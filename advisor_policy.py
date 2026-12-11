@@ -979,12 +979,12 @@ def flip_play(assignments, scores, slots=CUP_PREFERENCE):
 def advise_card_result(state):
     known = state.get("known_cups") or ()
     revealed = "、".join(f"{name} {amount:+d}" for name, amount in zip(CUP_LABELS, known) if type(amount) is int)
-    if not state.get("unresolved_glass_change") and revealed:
+    if not state.get("unresolved_glass_change"):
         preview = advise(state | {"stage": "pick"})
         if preview.cups or preview.action.startswith("选已知安全的"):
             preferred = next((cup.name for cup in preview.cups if cup.preferred), None)
             hint = f"按当前酒强，开放选杯后可优先考虑{preferred}。" if preferred else preview.explanation
-            return Decision("酒诡结果已更新", hint, "", "", preview.cups)
+            return Decision("酒诡结果已更新" if revealed else "酒诡演出中", hint, "", "", preview.cups)
     reason = "游戏尚未开放下一次选择。"
     if state.get("unresolved_glass_change"):
         reason = "改酒结果尚未揭晓。游戏显示新酒强后会更新概率。"
@@ -1003,12 +1003,12 @@ def advise_selected_trick(state):
     if cid is None:
         return advise_card_result(state)
 
-    slots = tuple(index for index in CUP_PREFERENCE if not trick.get("targetable") or
-                  index + 1 in trick["targetable"])
+    targets = trick.get("targetable") or ()
+    slots = tuple(index for index in CUP_PREFERENCE if index + 1 in targets)
     if cid == 1:
         slots = tuple(index for index in slots if index + 1 not in trick.get("opened", []))
     if not slots:
-        return Decision(f"{label}等待结算", "当前没有读到可选的目标杯。", "", "")
+        return advise_card_result(state)
     inputs = cup_inputs(state)
     assignments = inputs.placements if inputs else ()
     selected = tuple(index for index in CUP_PREFERENCE if index + 1 in trick.get("selected", []))

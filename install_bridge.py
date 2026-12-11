@@ -11,6 +11,7 @@ MOD_NAME = "CupTactics"
 RESOURCE_ROOT = Path(__file__).resolve().parent
 RUNTIME_FILES = ("UE4SS.dll", "UE4SS-settings.ini", "LICENSE")
 BRIDGE_LOCATION = "bridge-location.txt"
+READER_VERSION = 30
 MOD_ENTRY = re.compile(rb"(?im)^([ \t]*CupTactics[ \t]*:[ \t]*)[01]\b")
 
 
@@ -94,7 +95,7 @@ def bridge_location(state_dir):
         return None
 
 
-def bridge_is_installed(state_dir):
+def installed_bridge_version(state_dir):
     remembered = bridge_location(state_dir)
     games = [remembered] if remembered else steam_installations()
     for game in games:
@@ -113,8 +114,13 @@ def bridge_is_installed(state_dir):
         if BRIDGE_LOCATION in loader and remembered != game:
             continue
         if re.search(rb"(?im)^[ \t]*CupTactics[ \t]*:[ \t]*1\b", config) and lua_path(state_dir.resolve()) in loader:
-            return True
-    return False
+            try:
+                reader = (scripts / "reader.lua").read_bytes()
+            except OSError:
+                continue
+            version = re.search(rb'"reader_version":\s*(\d+)', reader)
+            return int(version[1]) if version else 0
+    return None
 
 
 def write_atomic(destination, data):

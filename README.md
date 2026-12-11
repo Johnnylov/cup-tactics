@@ -18,7 +18,7 @@
 2. 游戏退出后，双击 `CupTactics.exe`，在窗口里点「安装游戏接口」。助手会尝试定位 Steam 游戏目录，需要手动选择时会打开目录选择窗口。
 3. 安装完成后，从 Steam 启动游戏并进入酒桌。杯策会自动接入并显示建议。
 
-Windows 包需要 Windows 10 或 11 的 64 位环境，并附带 Python 运行时与游戏接口所需的 UE4SS 4.x。升级后如果进了酒桌仍无数据，退出游戏后点「修复游戏接口」，或双击包里的 `Install-Bridge.cmd` 重新安装。如果系统阻止写入游戏目录，请检查 Steam 库的写入权限。
+Windows 包需要 Windows 10 或 11 的 64 位环境，并附带 Python 运行时与游戏接口所需的 UE4SS 4.x。看到「更新游戏接口」时，先退出游戏，再点按钮更新。若进了酒桌仍无数据，退出游戏后点「修复游戏接口」，或双击包里的 `Install-Bridge.cmd` 重新安装。如果系统阻止写入游戏目录，请检查 Steam 库的写入权限。
 
 需要暂停桥接时，关闭游戏，把 `Binaries\Win64\ue4ss\Mods\mods.txt` 内的 `CupTactics : 1` 改为 `CupTactics : 0`，然后重新启动游戏。
 

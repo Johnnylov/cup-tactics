@@ -32,7 +32,7 @@ local function publish(body)
     if lastBody == body and now == lastPublish then return end
     local pending = statePath .. ".next"
     local stream = assert(io.open(pending, "wb"))
-    local written = stream:write('{"schema":1,"reader_version":29,"perspective":"player",', body, '}\n')
+    local written = stream:write('{"schema":1,"reader_version":30,"perspective":"player",', body, '}\n')
     if not stream:close() or not written then return end
     os.remove(statePath)
     if os.rename(pending, statePath) then lastBody, lastPublish = body, now end
@@ -275,6 +275,7 @@ local effectsWithoutDrinkChanges = {
     BP_SkillEffect_AddAlcoholMax_C = true,
     BP_SkillEffect_AddDrawCardByAlcoh_C = true,
     BP_SkillEffect_AddDrawCard_C = true,
+    BP_SkillEffect_SelectGlass_CheckGlassAlcohol_C = true,
     BP_SkillEffect_ChangeOtherCardRandom_C = true,
     BP_SkillEffect_SelectGlassTwice_C = true,
     BP_SkillEffect_ReduceAlcoholResultRandom_C = true,
@@ -418,12 +419,10 @@ end
 local glassMethods = {"GetGlassLeft", "GetGlassCenter", "GetGlassRight"}
 local targetingEffects = {
     BP_SkillEffect_SelectGlass_CheckGlassAlcohol_C = 1,
-    BP_SkillEffect_SelectGlassTwice_C = 2,
     BP_SkillEffect_SelectGlass_MultiplyAlcohol_C = 4,
     BP_SkillEffect_SelectGlassTwice_Fam_C = 5,
-    BP_SkillEffect_RemoveGlass_C = 6,
-    BP_SkillEffect_SelectGlass_ChangeDrink_CoinFlip_C = 8,
 }
+local targetCards = {[1] = true, [2] = true, [4] = true, [5] = true, [6] = true, [8] = true}
 local activeTurn, activeDirector, publicOffer, publicDrinks, publicAsta, unresolvedDynamic
 local changes, seenGlasses, seenDrinkIds, pendingChange
 local hadPickInput = false
@@ -505,27 +504,43 @@ local function discards_and_wallet(subsystem, progress, widget)
     return discard, wallet
 end
 
-local function current_trick(subsystem, cups, selecting, cardsVisible, skills, selectingPair, selectingBell)
+local function current_trick(subsystem, cups, selecting, skills, selectingPair, selectingBell)
     local item = subsystem.TrickCancelSkillItem
-    local cardId = valid(item) and item.SkillItemID or nil
-    local targetable, selected, opened = {}, {}, {}
+    local hasItem = valid(item)
+    local cardId
+    if selectingPair then
+        cardId = 2
+    elseif selectingBell then
+        cardId = 5
+    elseif not selecting and hasItem then
+        cardId = item.SkillItemID
+    end
+    local coin = FindFirstOf("WB_CoinFlip_C")
+    local coinflip = (not cardId or cardId == 8) and subsystem.bIsRecoverCoinFlip ~= true and visible(coin)
+    if coinflip then cardId = 8 end
+    if not cardId then return nil end
+
+    local targetable, available, selected, opened = {}, {}, {}, {}
     for index = 1, #glassMethods do
         local cup = cups[index]
         if valid(cup) then
-            if cup.WaitSelectForSkill == true then targetable[#targetable + 1] = index end
-            if cup.IsSelected == true then selected[#selected + 1] = index end
-            if cup.bIsOpenedToPlayer == true then opened[#opened + 1] = index end
+            local isOpened = cup.bIsOpenedToPlayer == true
+            if cup.IsSelected == true then
+                selected[#selected + 1] = index
+            elseif targetCards[cardId] and (cardId ~= 1 or not isOpened) and (cup.WaitSelectForSkill == true or selecting)
+                and query(cup, "GetActorEnableCollision") ~= false then
+                if cup.WaitSelectForSkill == true then targetable[#targetable + 1] = index end
+                if selecting then available[#available + 1] = index end
+            end
+            if isOpened then opened[#opened + 1] = index end
         end
     end
+    if selecting and #targetable == 0 then targetable = available end
     local successPercent, multiplier, checkExtra
-    if selectingPair then cardId = 2 end
-    if not cardId and selectingBell then cardId = 5 end
-    if (not cardId and (#targetable > 0 or selecting or not cardsVisible))
-        or cardId == 1 or cardId == 5 or cardId == 4 then
+    if cardId == 1 or cardId == 5 or cardId == 4 then
         for _, skill in ipairs(skills) do
             local id = targetingEffects[skill.class]
-            if id and (not cardId or id == cardId) then
-                cardId = id
+            if id == cardId then
                 if id == 5 and type(skill.effect.RandomPercent) == "number" then
                     successPercent = skill.effect.RandomPercent
                 end
@@ -539,26 +554,9 @@ local function current_trick(subsystem, cups, selecting, cardsVisible, skills, s
             end
         end
     end
-    local firstTrick = subsystem.FirstUsedTrickSkillItemID
-    if not cardId and selecting and (firstTrick == 2 or firstTrick == 5) then cardId = firstTrick end
-    local coin = FindFirstOf("WB_CoinFlip_C")
-    local coinflip = (not cardId or cardId == 8) and subsystem.bIsRecoverCoinFlip ~= true and visible(coin)
-    if coinflip and not cardId then cardId = 8 end
-    -- Glass target flags survive the target confirmation. They cannot identify an active card.
-    if not cardId then return nil end
-    if cardId == 7 and #targetable == 0 then return nil end
-    if cardId == 2 and not selecting and #targetable == 0 and not valid(item) then return nil end
-    if cardId == 5 and not selecting and not valid(item) then return nil end
-    if cardId == 6 and #targetable == 0 and not valid(item) then return nil end
-    if cardId == 2 and selecting and #targetable == 0 then
-        for index = 1, #glassMethods do
-            local cup = cups[index]
-            if valid(cup) and cup.IsSelected ~= true then targetable[#targetable + 1] = index end
-        end
-    end
     return {
         id = cardId,
-        name = valid(item) and item.SkillItemID == cardId and not item.bIsFaceDown and item.ItemName:ToString() or nil,
+        name = hasItem and item.SkillItemID == cardId and not item.bIsFaceDown and item.ItemName:ToString() or nil,
         targetable = targetable, selected = selected, opened = opened, coinflip = coinflip, success = successPercent,
         multiplier = multiplier, checkExtra = checkExtra,
     }
@@ -676,7 +674,7 @@ local function glass_changes_json()
     return '[' .. table.concat(list, ',') .. ']'
 end
 
-local subsystem, progress
+local subsystem, progress, selection
 
 local function poll()
     if not valid(subsystem) then subsystem = FindFirstOf("BCS_MainGameSubsystem") end
@@ -685,6 +683,7 @@ local function poll()
         if activeDirector then
             activeDirector = nil
             activeAbilities = {}
+            selection = nil
         end
         local stage = playedMatch and "between_matches" or "waiting"
         local coins = valid(progress) and progress.CurrentCoins or nil
@@ -711,6 +710,7 @@ local function poll()
         discardWatch, lastDiscard = nil, nil
         extraDiscardWidget, discardScanDelay = nil, 0
         activeAbilities = {}
+        selection = nil
     end
     if turn ~= activeTurn or game ~= activeDirector then
         activeTurn, activeDirector, publicOffer, publicDrinks = turn, game, nil, nil
@@ -728,7 +728,7 @@ local function poll()
     local skills, doping, doubleDrink = running_skills(subsystem)
     local boardAbility, offerChoice
     local boardActive = false
-    local trick
+    local trick, resolvingTrick
     local glasses = {}
     local stage = "waiting"
     if proposedRule then
@@ -754,18 +754,23 @@ local function poll()
         else
             local selectAbility = active_ability("GA_MainGameState_SelectGlassPlayer_C", directorAddress)
             local cardInput = active_ability("GA_MainGameState_SelectTrickCard_C", directorAddress) ~= nil
-            local pairAbility = doubleDrink and not selectAbility
+            local firstTrick = subsystem.FirstUsedTrickSkillItemID
+            local pairAbility = (doubleDrink or pairInProgress or firstTrick == 2) and not selectAbility
                 and active_ability("GA_SkillEffect_SelectGlassTwice_C", directorAddress) or nil
             local handler = subsystem.GlassPlacementHandler
-            local selecting = (selectAbility or pairAbility) and valid(handler) and #handler.GlassesOnBoard >= 2
-            if selecting then hadPickInput = true end
+            local selecting = (selectAbility or pairAbility) and valid(handler) and #handler.GlassesOnBoard > 0
             if cardInput or selecting or pairAbility then
+                if not valid(selection) then selection = FindFirstOf("BCS_ActorSelectionSubsystem") end
+                local canClickGlass = query(selection, "IsSelectionEnabled") ~= false
+                if selecting and canClickGlass then hadPickInput = true end
                 if valid(handler) then
                     for index, method in ipairs(glassMethods) do glasses[index] = query(handler, method) end
                 end
                 local cardsVisible = cardInput and visible(cardsWidget) and not cardsWidget.bDiscardMode
-                trick = current_trick(subsystem, glasses, selecting, cardsVisible, skills,
-                    pairAbility ~= nil or (selecting and (doubleDrink or pairInProgress)), selecting and bellInProgress)
+                    and query(cardsWidget, "GetIsEnabled") ~= false
+                trick = current_trick(subsystem, glasses, selecting, skills,
+                    pairAbility ~= nil or (selecting and (doubleDrink or pairInProgress or firstTrick == 2)),
+                    selecting and (bellInProgress or firstTrick == 5))
                 if cardsVisible and not (trick and trick.coinflip) then
                     trick = nil
                     stage = "cards"
@@ -777,7 +782,6 @@ local function poll()
                         os.remove(pairPath)
                     end
                 elseif trick then
-                    stage = "trick"
                     hadTrickInput = true
                     if trick.id == 4 or trick.id == 8 then
                         local abilityClass = trick.id == 4 and "GA_SkillEffect_SelectGlass_MultiplyAlcohol_C"
@@ -802,11 +806,22 @@ local function poll()
                             trick.selected[1] = firstPairSlot
                         end
                     end
-                elseif selecting then
+                    local confirmed = trick.id == 2 and #trick.selected >= 2
+                        or (trick.id ~= 2 and (#trick.selected > 0 or trick.changeTarget ~= nil))
+                        or (trick.id == 8 and pendingChange and pendingChange.confirmed)
+                    if trick.coinflip or (canClickGlass and not confirmed and #trick.targetable > 0) then
+                        stage = "trick"
+                    else
+                        stage = "card_result"
+                        resolvingTrick, trick = trick, nil
+                    end
+                elseif selecting and canClickGlass then
                     stage = "pick"
                     hadTrickInput = false
                 elseif cardInput and hadTrickInput then
                     stage = "card_result"
+                elseif selecting and hadPickInput then
+                    stage = "settling"
                 end
             elseif hadPickInput then
                 stage = "settling"
@@ -877,9 +892,10 @@ local function poll()
         end
     end
     local aimedEffect
-    if trick and trick.id == 4 then
+    local card = trick or resolvingTrick
+    if card and card.id == 4 then
         aimedEffect = "BP_SkillEffect_SelectGlass_MultiplyAlcohol_C"
-    elseif trick and trick.id == 8 then
+    elseif card and card.id == 8 then
         aimedEffect = "BP_SkillEffect_SelectGlass_ChangeDrink_CoinFlip_C"
     end
     local standard, reverseFemme, overkillMargin, blessingDrop, playerEffects, femmeEffects, redirect, settlementBlock =
@@ -916,6 +932,9 @@ local function poll()
                     end
                 end
             end
+        end
+        if pendingChange and resolvingTrick and resolvingTrick.id == pendingChange.cardId then
+            observe_glasses(resolvingTrick, firstTrick, revealed, revealedIds, false)
         end
         observe_glasses(trick, firstTrick, revealed, revealedIds, stage == "card_result")
     end

@@ -8,7 +8,7 @@ import tkinter as tk
 
 from advisor_policy import UPGRADE_RESERVE, Decision, advise, match_budget
 from advisor_reference import TRICK_NAMES, drink_reward_id
-from install_bridge import bridge_is_installed, data_directory, run_setup, setup_bridge
+from install_bridge import READER_VERSION, data_directory, installed_bridge_version, run_setup, setup_bridge
 
 
 CUP_HEADERS = ("杯位", "酒强", "建议选择率", "预计赢", "预计输", "预计平", "继续率")
@@ -376,7 +376,12 @@ def show_advisor(state_path, history=None):
             show_hand(decision.hints)
         if not decision.cups:
             return
-        table_title.configure(text="打碎不同杯时的结果" if decision.action.startswith("打碎") else "现在直接选杯")
+        title = "现在直接选杯"
+        if decision.action.startswith("打碎"):
+            title = "打碎不同杯时的结果"
+        elif decision.action in ("酒诡结果已更新", "酒诡演出中"):
+            title = "开放选杯后的预测"
+        table_title.configure(text=title)
         notes.configure(text=settlement_note)
         if previous and previous.cups == decision.cups:
             return
@@ -393,10 +398,13 @@ def show_advisor(state_path, history=None):
 
     def show_connection():
         try:
-            installed = bridge_is_installed(state_path.parent)
+            version = installed_bridge_version(state_path.parent)
         except OSError:
-            installed = False
-        if installed:
+            version = None
+        if version is not None and version < READER_VERSION:
+            show_bridge_upgrade(False)
+            return
+        if version is not None:
             status.configure(text="游戏接口已安装")
             decision = Decision("等待游戏数据", "请从 Steam 启动游戏并进入酒桌。已在酒桌时，可退出游戏并修复接口。",
                                 "等待对局", "")
@@ -407,6 +415,14 @@ def show_advisor(state_path, history=None):
                                 "等待对局", "")
             setup_button.configure(text="安装游戏接口")
         render(decision)
+        setup_button.pack(anchor="w", padx=24, pady=(0, 12), after=reason)
+
+    def show_bridge_upgrade(game_active):
+        status.configure(text="检测到旧版游戏接口")
+        setup_button.configure(text="更新游戏接口")
+        instruction = "请先退出游戏，再点击下方按钮。更新完成后从 Steam 启动游戏。" if game_active else (
+            "请点击下方按钮，更新完成后从 Steam 启动游戏。")
+        render(Decision("更新游戏接口", instruction, "", ""))
         setup_button.pack(anchor="w", padx=24, pady=(0, 12), after=reason)
 
     def install_game_bridge():
@@ -428,6 +444,8 @@ def show_advisor(state_path, history=None):
         rendered_state = state
         if state is None:
             show_connection()
+        elif not isinstance(state.get("reader_version"), int) or state["reader_version"] < READER_VERSION:
+            show_bridge_upgrade(True)
         else:
             setup_button.pack_forget()
             status.configure(text=status_text(state))
