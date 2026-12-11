@@ -402,6 +402,10 @@ def card_label(slot, card):
     return f"第 {slot} 张「{name}」{level}"
 
 
+def clamp_drink_strength(amount):
+    return max(-99, min(99, amount))
+
+
 def changed_strength(original, edit):
     if edit.get("before") not in (None, original):
         return None
@@ -409,7 +413,7 @@ def changed_strength(original, edit):
     if type(multiplier) is int and 2 <= multiplier <= 5:
         if original is None:
             return after if type(after) is int else None
-        estimate = min(99, original * multiplier)
+        estimate = clamp_drink_strength(original * multiplier)
         return estimate if after in (None, estimate) else None
     return after if type(after) is int else None
 
@@ -836,7 +840,7 @@ def blessing_plan(state, inputs, count, multiplier, bell_rank, kiss, *, targets=
         if key in assessments:
             return assessments[key][own]
         factors = tuple(multiplier ** marked.count(i) for i in range(3))
-        placements = tuple(tuple(min(99, abv * factors[i]) if factors[i] != 1 else abv for i, abv in enumerate(row))
+        placements = tuple(tuple(clamp_drink_strength(abv * factors[i]) if factors[i] != 1 else abv for i, abv in enumerate(row))
                            for row in inputs.placements)
         scoring = inputs.scoring
         if finish == 9:

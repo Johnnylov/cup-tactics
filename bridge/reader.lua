@@ -32,7 +32,7 @@ local function publish(body)
     if lastBody == body and now == lastPublish then return end
     local pending = statePath .. ".next"
     local stream = assert(io.open(pending, "wb"))
-    local written = stream:write('{"schema":1,"reader_version":27,"perspective":"player",', body, '}\n')
+    local written = stream:write('{"schema":1,"reader_version":28,"perspective":"player",', body, '}\n')
     if not stream:close() or not written then return end
     os.remove(statePath)
     if os.rename(pending, statePath) then lastBody, lastPublish = body, now end
@@ -543,7 +543,8 @@ local function current_trick(subsystem, cups, selecting, cardsVisible, skills, s
     local coin = FindFirstOf("WB_CoinFlip_C")
     local coinflip = (not cardId or cardId == 8) and subsystem.bIsRecoverCoinFlip ~= true and visible(coin)
     if coinflip and not cardId then cardId = 8 end
-    if not cardId and #targetable == 0 then return nil end
+    -- Glass target flags can outlive the card when play returns to the hand or drink selector.
+    if not cardId and (#targetable == 0 or cardsVisible or selecting) then return nil end
     if cardId == 7 and #targetable == 0 then return nil end
     if cardId == 2 and not selecting and #targetable == 0 and not valid(item) then return nil end
     if cardId == 5 and not selecting and not valid(item) then return nil end
@@ -749,15 +750,16 @@ local function poll()
                 if valid(handler) then
                     for index, method in ipairs(glassMethods) do glasses[index] = query(handler, method) end
                 end
-                local cardsVisible = visible(cardsWidget)
+                local cardsVisible = cardInput and visible(cardsWidget) and not cardsWidget.bDiscardMode
                 trick = current_trick(subsystem, glasses, selecting, cardsVisible, skills,
                     pairAbility ~= nil or (selecting and (doubleDrink or pairInProgress)), selecting and bellInProgress)
                 if trick then
                     stage = "trick"
-                    if trick.id == 8 then
-                        local coinAbility = active_ability("GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C",
-                            directorAddress)
-                        local target = coinAbility and coinAbility["Selected Glass"]
+                    if trick.id == 4 or trick.id == 8 then
+                        local abilityClass = trick.id == 4 and "GA_SkillEffect_SelectGlass_MultiplyAlcohol_C"
+                            or "GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C"
+                        local ability = active_ability(abilityClass, directorAddress)
+                        local target = ability and ability[trick.id == 4 and "As BP Glass" or "Selected Glass"]
                         if valid(target) then
                             for index = 1, #glassMethods do
                                 if valid(glasses[index]) and glasses[index]:GetAddress() == target:GetAddress() then
@@ -776,7 +778,7 @@ local function poll()
                             trick.selected[1] = firstPairSlot
                         end
                     end
-                elseif cardInput and cardsVisible and not cardsWidget.bDiscardMode then
+                elseif cardsVisible then
                     stage = "cards"
                     bellInProgress, bellChance = false, nil
                     if pairInProgress and not doubleDrink then
@@ -882,6 +884,12 @@ local function poll()
                     local drink = cup.DrinkData
                     if valid(drink) then
                         local abv = public_strength(drink, publicAsta)
+                        local effect = cup.EffectToDrink
+                        local multiplier = effect and effect.Multiplier
+                        if type(abv) == "number" and type(multiplier) == "number" and multiplier ~= 1 then
+                            local amount = abv * multiplier
+                            abv = math.max(-99, math.min(99, amount < 0 and math.ceil(amount) or math.floor(amount)))
+                        end
                         known[index] = json(abv)
                         knownDrinks[index] = json(drink.DrinkID)
                         revealedIds[index] = drink.DrinkID
