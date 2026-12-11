@@ -32,7 +32,7 @@ local function publish(body)
     if lastBody == body and now == lastPublish then return end
     local pending = statePath .. ".next"
     local stream = assert(io.open(pending, "wb"))
-    local written = stream:write('{"schema":1,"reader_version":35,"perspective":"player",', body, '}\n')
+    local written = stream:write('{"schema":1,"reader_version":36,"perspective":"player",', body, '}\n')
     if not stream:close() or not written then return end
     os.remove(statePath)
     if os.rename(pending, statePath) then lastBody, lastPublish = body, now end
@@ -40,6 +40,12 @@ end
 
 local function visible(widget)
     return query(widget, "IsInViewport") == true and query(widget, "IsVisible") == true
+end
+
+local function open_hand(widget, cardAbilityActive)
+    if not visible(widget) or widget.bDiscardMode then return nil end
+    local enabled = query(widget, "GetIsEnabled")
+    if enabled == true or (cardAbilityActive and enabled ~= false) then return widget end
 end
 
 local function active_ability(className, directorAddress)
@@ -213,7 +219,7 @@ local function hand_json(subsystem, progress, cardsWidget, stage, playerStatus, 
     local available = {}
     if stage == "cards" then
         local activatable = cardsWidget.ActivatableSkillDatas
-        for index = 1, #activatable do
+        for index = 1, activatable and #activatable or 0 do
             local card = activatable[index]
             if valid(card) then available[card:GetFullName()] = true end
         end
@@ -762,7 +768,7 @@ local function poll()
     local skills, doping, doubleDrink = running_skills(subsystem)
     local boardAbility, offerChoice
     local boardActive = false
-    local trick, resolvingTrick
+    local trick, resolvingTrick, cardWait
     local glasses = {}
     local stage = "waiting"
     if proposedRule then
@@ -795,7 +801,6 @@ local function poll()
             if cardAbility and valid(cardAbility["WB Cards"]) then
                 roundCardsWidget = cardAbility["WB Cards"]
             end
-            if visible(roundCardsWidget) then cardsWidget = roundCardsWidget end
             local firstTrick = subsystem.FirstUsedTrickSkillItemID
             local pairAbility = (doubleDrink or pairInProgress or firstTrick == 2) and not selectAbility
                 and active_ability("GA_SkillEffect_SelectGlassTwice_C", directorAddress) or nil
@@ -822,18 +827,22 @@ local function poll()
                 end
             end
             local coinflip = subsystem.bIsRecoverCoinFlip ~= true and visible(FindFirstOf("WB_CoinFlip_C"))
+            local bartenderPicking = false
             if not drinksCommitted and (hadTrickInput or hadPickInput or not (cardInput or selecting or aimingAbility)) then
                 drinksCommitted = active_ability("GA_MainGameState_SelectedGlassBoth_C", directorAddress) ~= nil
                     or active_ability("GA_MainGameState_Cheer_C", directorAddress) ~= nil
                 if not drinksCommitted and subsystem.bIsReverseGlassSelect ~= true then
-                    awaitingBartender = awaitingBartender
-                        or active_ability("GA_MainGameState_SelectGlassBartender_C", directorAddress) ~= nil
+                    bartenderPicking = active_ability("GA_MainGameState_SelectGlassBartender_C", directorAddress) ~= nil
+                    awaitingBartender = awaitingBartender or bartenderPicking
                 end
             end
             if drinksCommitted then
                 stage = "settling"
                 hadTrickInput = false
-            elseif hadCardInput or selecting or aimingAbility or hadTrickInput or coinflip then
+            elseif (hadCardInput or hadTrickInput or hadPickInput) and not awaitingBartender
+                and query(subsystem, "IsTrickOveruseSelfDestructPending") == true then
+                stage = "trick_overuse"
+            elseif hadCardInput or selecting or aimingAbility or hadTrickInput or coinflip or publicDrinks then
                 if not valid(selection) then selection = FindFirstOf("BCS_ActorSelectionSubsystem") end
                 local canClickGlass = query(selection, "IsSelectionEnabled") == true
                 local pickOpen = false
@@ -847,12 +856,11 @@ local function poll()
                         end
                     end
                 end
-                local cardsVisible = false
-                -- The hand can reopen in the gap before the card ability becomes active again.
-                if not pickOpen and (hadCardInput or hadTrickInput) and visible(cardsWidget)
-                    and not cardsWidget.bDiscardMode then
-                    local enabled = query(cardsWidget, "GetIsEnabled")
-                    cardsVisible = enabled == true or (cardInput and enabled ~= false)
+                local availableHand
+                if not pickOpen and not bartenderPicking and (hadCardInput or hadTrickInput or publicDrinks) then
+                    -- A previously captured widget can remain visible while the director opens a different hand.
+                    availableHand = open_hand(roundCardsWidget, cardInput)
+                        or open_hand(cardsWidget, cardInput)
                 end
                 trick = current_trick(subsystem, glasses, selecting, skills,
                     pairAbility ~= nil or (selecting and (doubleDrink or pairInProgress or firstTrick == 2)),
@@ -878,7 +886,8 @@ local function poll()
                         or (trick.id == 8 and pendingChange and pendingChange.confirmed)
                     trickOpen = trick.coinflip or (canClickGlass and not confirmed and #trick.targetable > 0)
                 end
-                if cardsVisible and not (trickOpen and (aimingAbility or trick.coinflip)) then
+                if availableHand and not (trickOpen and (aimingAbility or trick.coinflip)) then
+                    cardsWidget = availableHand
                     resolvingTrick, trick = trick, nil
                     stage = "cards"
                     hadTrickInput, awaitingBartender = false, false
@@ -903,6 +912,13 @@ local function poll()
                 elseif hadTrickInput or (hadCardInput and type(firstTrick) == "number" and firstTrick > 0) then
                     stage = "card_result"
                 end
+                if stage == "card_result" then
+                    if selecting or aimingAbility then
+                        cardWait = canClickGlass and "no_target" or "glass_locked"
+                    else
+                        cardWait = "no_open_input"
+                    end
+                end
             elseif hadPickInput or awaitingBartender then
                 stage = "settling"
             end
@@ -920,7 +936,7 @@ local function poll()
         or (valid(femmeStatus) and femmeStatus.bBusted == true)) then
         stage = "settling"
     end
-    if stage == "waiting" or stage == "settling" then
+    if stage == "waiting" or stage == "settling" or stage == "trick_overuse" then
         if stage == "waiting" then
             if boardActive then
                 stage = "preparing_offer"
@@ -1035,6 +1051,7 @@ local function poll()
     local canChange = type(refreshCost) == "number" and refreshCost <= progress.CurrentCoins
         and query(offerChoice.NavButtonLeft, "GetIsEnabled") ~= false
     publish('"stage":' .. json(stage) .. ',"match":' .. json(game) .. ',"turn":' .. json(turn)
+        .. ',"card_wait":' .. json(cardWait)
         .. ',"trick":' .. trick_json(trick)
         .. ',"player":' .. status_json(playerStatus) .. ',"femme":' .. status_json(femmeStatus)
         .. ',"standard_rules":' .. json(standard) .. ',"can_change":' .. json(canChange)

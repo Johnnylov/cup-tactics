@@ -985,7 +985,10 @@ def advise_card_result(state):
             preferred = next((cup.name for cup in preview.cups if cup.preferred), None)
             hint = f"按当前酒强，开放选杯后可优先考虑{preferred}。" if preferred else preview.explanation
             return Decision("酒诡结果已更新" if revealed else "酒诡演出中", hint, "", "", preview.cups)
-    reason = "游戏尚未开放下一次选择。"
+    reason = {
+        "glass_locked": "游戏暂时锁定杯位，开放后会更新选杯建议。",
+        "no_target": "游戏当前没有开放可选目标。",
+    }.get(state.get("card_wait"), "等游戏重新开放手牌或选杯。")
     if state.get("unresolved_glass_change"):
         reason = "改酒结果尚未揭晓。游戏显示新酒强后会更新概率。"
     elif revealed:
@@ -1515,6 +1518,8 @@ def advise(state):
         return advise_selected_trick(state)
     if stage == "card_result":
         return advise_card_result(state)
+    if stage == "trick_overuse":
+        return Decision("醉意上限已耗尽", "游戏正在进入酒诡过量结局。", "", "")
     if stage == "between_matches":
         return Decision("对局已结束", "在酒吧可以查看灵魂价格和局后升级。", "", "")
     if stage == "settling":

@@ -11,7 +11,7 @@ MOD_NAME = "CupTactics"
 RESOURCE_ROOT = Path(__file__).resolve().parent
 RUNTIME_FILES = ("UE4SS.dll", "UE4SS-settings.ini", "LICENSE")
 BRIDGE_LOCATION = "bridge-location.txt"
-READER_VERSION = 35
+READER_VERSION = 36
 MOD_ENTRY = re.compile(rb"(?im)^([ \t]*CupTactics[ \t]*:[ \t]*)[01]\b")
 
 

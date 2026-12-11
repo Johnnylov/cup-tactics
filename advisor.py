@@ -15,7 +15,7 @@ CUP_HEADERS = ("杯位", "酒强", "建议选择率", "预计赢", "预计输", 
 COIN_CAP = 999
 MAX_STATE_SIZE = 16_384
 CUP_STAGES = frozenset(("offer", "cards", "trick", "card_result", "pick"))
-HISTORY_STAGES = CUP_STAGES | {"settling", "rule", "discard", "between_matches"}
+HISTORY_STAGES = CUP_STAGES | {"settling", "rule", "discard", "trick_overuse", "between_matches"}
 
 
 def percent(value):
