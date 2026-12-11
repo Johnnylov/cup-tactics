@@ -32,7 +32,7 @@ local function publish(body)
     if lastBody == body and now == lastPublish then return end
     local pending = statePath .. ".next"
     local stream = assert(io.open(pending, "wb"))
-    local written = stream:write('{"schema":1,"reader_version":26,"perspective":"player",', body, '}\n')
+    local written = stream:write('{"schema":1,"reader_version":27,"perspective":"player",', body, '}\n')
     if not stream:close() or not written then return end
     os.remove(statePath)
     if os.rename(pending, statePath) then lastBody, lastPublish = body, now end
@@ -204,6 +204,8 @@ local function card_rank_status(card, rank, intoxication, limit, restriction)
     return reached, nextThreshold
 end
 
+local rescueCard = {[3] = true, [6] = true, [9] = true}
+
 local function hand_json(subsystem, progress, cardsWidget, stage, playerStatus, restriction)
     local entries = {}
     local playable = {}
@@ -225,14 +227,21 @@ local function hand_json(subsystem, progress, cardsWidget, stage, playerStatus, 
             else
                 local id = card.SkillItemID
                 local rank = query(progress, "GetSkillRankByAsset", card)
-                local usable = false
-                if stage == "cards" and not card.bIsSealed then
+                local canAssessOffer = stage == "offer" and rescueCard[id] == true
+                local usable, offerUsable = false, nil
+                if (stage == "cards" or canAssessOffer) and not card.bIsSealed then
                     local outReason = {}
-                    usable = query(subsystem, "CanUseTrick", card, outReason)
-                    if type(usable) ~= "boolean" then usable = available[card:GetFullName()] == true end
+                    local nativeUsable = query(subsystem, "CanUseTrick", card, outReason)
+                    if canAssessOffer then
+                        offerUsable = nativeUsable == true
+                    elseif type(nativeUsable) == "boolean" then
+                        usable = nativeUsable
+                    else
+                        usable = available[card:GetFullName()] == true
+                    end
                 end
                 local effectiveRank, nextThreshold
-                if stage == "cards" and type(id) == "number" and id >= 1 and id <= 10 then
+                if (stage == "cards" or offerUsable) and type(id) == "number" and id >= 1 and id <= 10 then
                     effectiveRank, nextThreshold = card_rank_status(card, rank,
                         playerStatus.AlcoholCurrent, playerStatus.AlcoholMax, restriction)
                 end
@@ -250,7 +259,8 @@ local function hand_json(subsystem, progress, cardsWidget, stage, playerStatus, 
                     .. ',"percentage_requirement":' .. json(card.bRequiredAlcoholIsPercentage)
                     .. ',"sealed":' .. json(card.bIsSealed)
                     .. ',"requires_unopened_glass":' .. json(card.bRequiresUnopenedGlass)
-                    .. ',"usable":' .. json(usable) .. '}'
+                    .. ',"usable":' .. json(usable)
+                    .. (offerUsable ~= nil and ',"offer_usable":' .. json(offerUsable) or "") .. '}'
             end
         end
     end

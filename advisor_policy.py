@@ -584,7 +584,8 @@ def build_drink_odds(state, known):
     return slots
 
 
-def cup_decision(stage, state, ratings, known):
+def cup_decision(stage, state, ratings, inputs):
+    known = inputs.known
     scores = list(map(cup_score, ratings))
     best = max(scores)
     best_indexes = [index for index in CUP_PREFERENCE if scores[index] == best]
@@ -647,11 +648,20 @@ def cup_decision(stage, state, ratings, known):
         can_change = state.get("can_change") is True
         free = type(cost) is int and cost == 0
         price = "免费" if free else f"{cost:,} 金币" if type(cost) is int else "费用待读取"
-        reason = f"当前酒组的爆醉风险约 {float(risk):.0%}，本回合胜算约 {float(chance):.0%}。换酒费用 {price}。"
+        reason = f"直接喝的爆醉风险约 {float(risk):.0%}，本回合胜算约 {float(chance):.0%}。换酒费用 {price}。"
         poor_trade = (not build_reason and free and state.get("drink_refresh_count") == 0 and risk == chance == 0
                       and odds["progress"] <= -Fraction(1, 4))
         danger_threshold = Fraction(1, 3) if free else Fraction(1, 2)
         worth_refreshing = (risk >= danger_threshold and risk > chance) or poor_trade
+        rescue = safe_offer_card(state, inputs, price_to_beat=cost if can_change else None) if risk else None
+        if rescue:
+            slot, rescue_card, fee, after = rescue
+            label = card_label(slot, rescue_card)
+            fee_text = f"用牌消耗 {fee:,} 金币。" if fee else "用牌免费。"
+            plan = f"游戏已确认{label}满足用牌条件。锁定后先用它，预计可把爆醉风险降至 0%。{fee_text}"
+            if after["win"]:
+                plan += f"预计本回合胜算约 {float(after['win']):.0%}。"
+            return Decision("锁定酒组，先用保命牌", reason + plan, f"锁定后用{label}", "锁定后会复核可用状态和杯位。", cups)
         if can_change and worth_refreshing and can_spend(wallet, cost):
             if poor_trade:
                 reason += "这组酒会明显压缩你的醉意空间，建议免费换一次。"
@@ -760,6 +770,49 @@ def advise_discard(state):
 def combo_rank(card):
     rank = card.get("effective_rank")
     return rank if type(rank) is int and 0 <= rank <= 3 else 0
+
+
+def rescue_card_ratings(inputs, card_id, rank):
+    scores = inputs.scoring
+    if card_id == 3:
+        drop, limit_cost = COOL_OFF_VALUES[rank]
+        current = max(0, scores[2] - drop)
+        gain = scores[2] - current - limit_cost
+        if gain > 0:
+            return rate_placements(inputs.placements, scores[0] + gain, scores[1], current, *scores[3:])
+    elif card_id == 6:
+        return rate_placements(inputs.placements, *scores, smash=True)
+    elif card_id == 9 and not scores[4] and not scores[6]:
+        return rate_placements(inputs.placements, *scores[:7], scores[7] + (("redirect", 0),), scores[8])
+    return None
+
+
+def safe_offer_card(state, inputs, price_to_beat):
+    wallet = state.get("wallet") or {}
+    fee = wallet.get("trick_cost")
+    if not can_spend(wallet.get("coins"), fee):
+        return None
+    if type(price_to_beat) is int and fee > price_to_beat:
+        return None
+
+    choices = []
+    evaluated = set()
+    for slot, card in read_hand(state):
+        card_id = card.get("id")
+        if (card_id not in (3, 6, 9) or card.get("face_down") or card.get("sealed")
+                or card.get("offer_usable") is not True):
+            continue
+        rank = combo_rank(card)
+        if (card_id, rank) in evaluated:
+            continue
+        evaluated.add((card_id, rank))
+        rows = rescue_card_ratings(inputs, card_id, rank)
+        if not rows:
+            continue
+        best = max(rows, key=cup_score)
+        if not (best["loss"] or best["draw"]):
+            choices.append((slot, card, fee, best))
+    return max(choices, key=lambda candidate: cup_score(candidate[3]), default=None)
 
 
 def blessing_plan(state, inputs, count, multiplier, bell_rank, kiss, *, targets=CUP_PREFERENCE, aimed=False):
@@ -986,7 +1039,7 @@ def advise_selected_trick(state):
             ratings = rate_placements(assignments, *inputs.scoring, smash=not is_bell,
                                       bell_success=probability, try_two=is_bell)
             if len(slots) == 3:
-                rated = cup_decision("trick", state, ratings, inputs.known)
+                rated = cup_decision("trick", state, ratings, inputs)
                 if is_bell:
                     reason = ("已覆盖梵喝一杯或两杯的可能结果。" if probability is None
                               else f"按错乱之钟这轮的 {chance}% 成功率计算。")
@@ -1151,23 +1204,20 @@ def tactical_hints(state, inputs, ratings):
             if card.get("effective_rank") is None:
                 effect = "按基础效果估算，" + effect
             reason = effect
-            if assignments:
-                scores = inputs.scoring
+            after = rescue_card_ratings(inputs, cid, rank) if assignments else None
+            if after:
+                improved = max(after, key=cup_score)
+                risk_after = improved["loss"] + improved["draw"]
                 gain = min(player[0], drop) - limit_cost
-                if gain > 0:
-                    after = rate_placements(assignments, scores[0] + gain, scores[1],
-                                            max(0, player[0] - drop), *scores[3:])
-                    improved = max(after, key=cup_score)
-                    risk_after = improved["loss"] + improved["draw"]
-                    if risk_after < danger:
-                        priority = 92
-                        reason = effect + "可降低这轮直接饮酒的爆醉风险。"
-                    elif risk_after <= danger and improved["win"] > preferred["win"]:
-                        priority = 94
-                        reason = effect + "可扩大安全选杯范围，提高本轮胜算。"
-                    elif risk_after == danger == 0 and gain >= 4 and player[0] + own_gap - preferred["after"] <= 4:
-                        priority = 79
-                        reason = effect + f"这轮喝完会贴近上限，先用可净增 {gain} 点醉意空间。"
+                if risk_after < danger:
+                    priority = 92
+                    reason = effect + "可降低这轮直接饮酒的爆醉风险。"
+                elif risk_after <= danger and improved["win"] > preferred["win"]:
+                    priority = 94
+                    reason = effect + "可扩大安全选杯范围，提高本轮胜算。"
+                elif risk_after == danger == 0 and gain >= 4 and player[0] + own_gap - preferred["after"] <= 4:
+                    priority = 79
+                    reason = effect + f"这轮喝完会贴近上限，先用可净增 {gain} 点醉意空间。"
         elif cid == 4:
             reason = "考虑了单次强化、叠加，以及当前可接的收尾牌。"
             if plan:
@@ -1197,7 +1247,7 @@ def tactical_hints(state, inputs, ratings):
         elif cid == 6:
             reason = "打碎酒杯可避开自己的这次饮酒，优先留给高风险回合。"
             if assignments:
-                after = rate_placements(assignments, *inputs.scoring, smash=True)
+                after = rescue_card_ratings(inputs, cid, rank)
                 target = max(CUP_PREFERENCE, key=lambda index: cup_score(after[index]))
                 probability = after[target]["loss"] + after[target]["draw"]
                 if danger >= Fraction(1, 3) and probability < danger:
@@ -1248,8 +1298,7 @@ def tactical_hints(state, inputs, ratings):
         elif cid == 9:
             reason = "把本回合饮酒增加的醉意转给梵，注意用后手牌可能减少。"
             if assignments and not blessing and state.get("femme_reverse") is not True:
-                rules = inputs.scoring
-                after = rate_placements(assignments, *rules[:7], rules[7] + (("redirect", 0),), rules[8])
+                after = rescue_card_ratings(inputs, cid, rank)
                 best_index = max(CUP_PREFERENCE, key=lambda index: cup_score(after[index]))
                 best_after = after[best_index]
                 risk_after = best_after["loss"] + best_after["draw"]
@@ -1467,7 +1516,7 @@ def advise(state):
     inputs = cup_inputs(state) if state.get("standard_rules") is True else None
     ratings = rate_placements(inputs.placements, *inputs.scoring) if inputs else None
     if ratings:
-        decision = cup_decision(stage, state, ratings, inputs.known)
+        decision = cup_decision(stage, state, ratings, inputs)
     elif state.get("unresolved_glass_change") is True:
         decision = incomplete_glass_decision(state, stage) or Decision(
             "先确认改酒结果", "起始酒组仍可查看。优先揭晓一杯，确认当前有安全杯后再选。", "", "")
