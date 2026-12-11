@@ -127,6 +127,12 @@ def apply_drink_adjustments(amount, adjustments):
     return amount
 
 
+def settlement_outcome(player_busts, femme_busts):
+    if player_busts:
+        return "draw" if femme_busts else "loss"
+    return "win" if femme_busts else "continue"
+
+
 @lru_cache(maxsize=2048)
 def drink_outcome_parts(own_raw, other_raw, player_gap, femme_gap, player_current, femme_current,
                         femme_reverse, overkill_margin, blessing_drop, player_effects, femme_effects):
@@ -142,14 +148,7 @@ def drink_outcome_parts(own_raw, other_raw, player_gap, femme_gap, player_curren
     other_loses = other >= femme_gap + overkill_margin
     if overkill_margin and femme_gap <= other < femme_gap + overkill_margin:
         other = max(-femme_current, femme_gap - 6)
-    if own_loses and other_loses:
-        outcome = "draw"
-    elif own_loses:
-        outcome = "loss"
-    elif other_loses:
-        outcome = "win"
-    else:
-        outcome = "continue"
+    outcome = settlement_outcome(own_loses, other_loses)
     shift = other * player_gap - own * femme_gap if outcome == "continue" else 0
     after = player_current + own
     margin = own_gap - own
@@ -465,13 +464,9 @@ def public_bottle_placements(state, known):
     return result
 
 
-def cup_inputs(state):
+def cup_scoring(state):
     player, femme = (side_status(state, side) for side in ("player", "femme"))
-    offers = state.get("offers")
-    known = state.get("known_cups", [None, None, None])
-    if not player or not femme or not isinstance(known, list) or len(known) != 3:
-        return None
-    if any(abv is not None and type(abv) is not int for abv in known):
+    if not player or not femme:
         return None
     overkill = state.get("femme_overkill_margin")
     blessing = state.get("player_blessing_drop")
@@ -479,9 +474,19 @@ def cup_inputs(state):
     femme_effects = drink_adjustments(state.get("femme_drink_effects"))
     if player_effects is None or femme_effects is None:
         return None
-    scoring = (player[1], femme[1], player[0], femme[0], state.get("femme_reverse") is True,
-               overkill if type(overkill) is int and overkill > 0 else 0,
-               blessing if type(blessing) is int and blessing > 0 else 0, player_effects, femme_effects)
+    return (player[1], femme[1], player[0], femme[0], state.get("femme_reverse") is True,
+            overkill if type(overkill) is int and overkill > 0 else 0,
+            blessing if type(blessing) is int and blessing > 0 else 0, player_effects, femme_effects)
+
+
+def cup_inputs(state):
+    scoring = cup_scoring(state)
+    offers = state.get("offers")
+    known = state.get("known_cups", [None, None, None])
+    if not scoring or not isinstance(known, list) or len(known) != 3:
+        return None
+    if any(abv is not None and type(abv) is not int for abv in known):
+        return None
     if all(abv is not None for abv in known):
         return CupInputs((tuple(known),), known, scoring)
     public = public_bottle_placements(state, known)
@@ -1302,6 +1307,100 @@ def tactical_hints(state, inputs, ratings):
     return tuple(hints)
 
 
+def partial_match_outcomes(own_raw, opponent_raw, scoring):
+    if own_raw is not None and opponent_raw is not None:
+        return {drink_outcome_parts(own_raw, opponent_raw, *scoring)[0]}
+
+    gap, other_gap, current, other_current, reverse, overkill, blessing, effects, other_effects = scoring
+    redirect = any(kind == "redirect" for kind, _ in effects)
+    if own_raw is None:
+        transfer = None if redirect else 0
+        own_bust = {False} if redirect and gap > blessing else {False, True}
+    else:
+        own = max(-current, apply_drink_adjustments(own_raw, effects))
+        transfer = max(0, own) if redirect else 0
+        own -= transfer
+        gaps = (gap, gap - blessing) if blessing else (gap,)
+        own_bust = {own >= possible_gap for possible_gap in gaps}
+
+    if opponent_raw is None or transfer is None:
+        other_bust = {False, True}
+    else:
+        if reverse and not any(kind == "invert" for kind, _ in other_effects):
+            other_effects = (("invert", 0),) + other_effects
+        other = max(-other_current, apply_drink_adjustments(opponent_raw, other_effects))
+        other_bust = {other + transfer >= other_gap + overkill}
+    return {settlement_outcome(own, other) for own in own_bust for other in other_bust}
+
+
+def partial_cup_decision(state, stage):
+    known = state.get("known_cups", [None] * 3)
+    if not isinstance(known, list) or len(known) != 3:
+        return None
+    if any(abv is not None and type(abv) is not int for abv in known):
+        return None
+    scoring = cup_scoring(state)
+    bottles = public_bottle_placements(state, known)
+    if not scoring or not bottles:
+        return None
+    placements = [tuple(abv for _, abv, _ in row) for row in bottles]
+    if not any(None in row for row in placements):
+        return None
+
+    total = len(placements)
+    cups = []
+    for index, name in enumerate(CUP_LABELS):
+        guaranteed = Counter()
+        possible = Counter()
+        pessimistic = Counter()
+        for row in placements:
+            # Each public placement has equal weight. Unconfirmed strengths widen its outcome set.
+            outcomes = {outcome for other, amount in enumerate(row) if other != index
+                        for outcome in partial_match_outcomes(row[index], amount, scoring)}
+            for outcome in outcomes:
+                possible[outcome] += 1
+                if len(outcomes) == 1:
+                    guaranteed[outcome] += 1
+            pessimistic[min(outcomes, key=OUTCOME_RANK.__getitem__)] += 1
+        bounds = tuple((Fraction(guaranteed[outcome], total), Fraction(possible[outcome], total))
+                       for outcome in OUTCOMES)
+        strengths = {row[index] for row in placements}
+        displayed = tuple(sorted(abv for abv in strengths if abv is not None))
+        source = "含动态酒" if None in strengths and displayed else "动态酒强" if not displayed else "推断"
+        if known[index] is not None:
+            source = "已查"
+        cups.append(CupDecision(name, Fraction(0), *(Fraction(pessimistic[outcome], total) for outcome in OUTCOMES),
+                                False, displayed, source, bounds))
+
+    safe = [index for index in CUP_PREFERENCE if not (cups[index].bounds[1][1] or cups[index].bounds[2][1])]
+    gap, _, current, _, _, _, _, effects, _ = scoring
+    redirect = any(kind == "redirect" for kind, _ in effects)
+
+    def worst_gain(cup):
+        if cup.strength_source in ("含动态酒", "动态酒强"):
+            return 0  # An unconfirmed drink can only be picked here if positive gain is transferred.
+        gain = max(apply_drink_adjustments(abv, effects) for abv in cup.strengths)
+        return max(-current, min(0, gain) if redirect else gain)
+
+    def safe_cup_score(index):
+        return *cups[index].bounds[0], -worst_gain(cups[index])
+
+    preferred = max(safe, key=safe_cup_score, default=None)
+    if preferred is not None:
+        cups[preferred] = replace(cups[preferred], selection=Fraction(1), preferred=True)
+    cups = tuple(cups)
+    if preferred is None:
+        return Decision("动态酒强待确认", "各杯的区间已考虑未确定的酒强。当前还没有一杯能确认安全。",
+                        "", "", cups)
+    if stage == "offer":
+        return Decision("锁定这组酒", "按目前的公开信息，这组酒有可确认安全的杯。",
+                        "暂不出牌", "先锁定酒组。", cups)
+    cup = cups[preferred]
+    source = "已揭晓" if known[preferred] is not None else "可由公开酒组推断为安全杯"
+    return Decision(f"选已知安全的{cup.name}", f"{cup.name}{source}。喝完的醉意最高为 {current + worst_gain(cup)}/{current + gap}。"
+                    "胜负区间仍取决于动态酒强与梵的选杯。", "", "", cups)
+
+
 def incomplete_glass_decision(state, stage):
     if stage not in ("cards", "pick") or state.get("standard_rules") is not True:
         return None
@@ -1376,7 +1475,7 @@ def advise(state):
         reason = SETTLEMENT_BLOCKS.get(state.get("settlement_block"), "部分结算条件尚未确认。")
         decision = Decision("暂不能判断如何选杯", reason, "", "")
     elif state.get("unresolved_dynamic_drink") is True:
-        decision = incomplete_glass_decision(state, stage) or Decision(
+        decision = partial_cup_decision(state, stage) or incomplete_glass_decision(state, stage) or Decision(
             "动态酒强待确认", "这组酒含有度数尚未确认的酒。确认后会更新选杯概率。", "", "")
     else:
         decision = Decision("等待完整酒组", "需要双方醉意、上限和本轮公开酒强。", "", "")

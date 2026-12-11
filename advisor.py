@@ -31,7 +31,7 @@ def percent_range(bounds):
 def cup_values(row):
     strength = "/".join(map(str, row.strengths))
     if row.strength_source:
-        strength += f" · {row.strength_source}"
+        strength = f"{strength} · {row.strength_source}" if strength else row.strength_source
     return row.name, strength, percent(row.selection), *(percent_range(bounds) for bounds in row.bounds)
 
 
