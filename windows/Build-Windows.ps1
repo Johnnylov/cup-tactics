@@ -3,13 +3,14 @@ param(
     [Parameter(Mandatory)]
     [string]$OutputDirectory,
     [string]$UE4SSArchive,
-    [string]$Python = "python"
+    [string]$Python = "python",
+    [string]$BuildDirectory
 )
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $output = [IO.Path]::GetFullPath($OutputDirectory)
-$build = Join-Path $repo "build"
+$build = if ($BuildDirectory) { [IO.Path]::GetFullPath($BuildDirectory) } else { Join-Path $repo "build" }
 $runtime = Join-Path $build "vendor/ue4ss"
 New-Item -ItemType Directory -Force -Path $output,$build,"$runtime/ue4ss" | Out-Null
 

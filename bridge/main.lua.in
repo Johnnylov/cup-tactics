@@ -1,5 +1,22 @@
-local directory = @STATE_DIR@
-local load, loadError = loadfile(@READER@)
+local directory
+for _, path in ipairs({@STATE_DIR@}) do
+    local location = io.open(path .. "/bridge-location.txt", "rb")
+    if location then
+        location:close()
+        directory = path
+        break
+    end
+end
+if not directory then
+    print("[CupTactics] State directory unavailable. Reinstall the game bridge.\n")
+    return
+end
+
+local load, loadError
+for _, path in ipairs({@READER@}) do
+    load, loadError = loadfile(path)
+    if load then break end
+end
 if not load then
     print("[CupTactics] " .. tostring(loadError) .. "\n")
     return

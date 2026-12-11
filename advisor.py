@@ -8,7 +8,7 @@ import tkinter as tk
 
 from advisor_policy import UPGRADE_RESERVE, Decision, advise, match_budget
 from advisor_reference import TRICK_NAMES, drink_reward_id
-from install_bridge import data_directory, run_setup
+from install_bridge import bridge_is_installed, data_directory, run_setup, setup_bridge
 
 
 CUP_HEADERS = ("杯位", "酒强", "建议选择率", "预计赢", "预计输", "预计平", "继续率")
@@ -248,6 +248,9 @@ def show_advisor(state_path, history=None):
     reason = tk.Label(root, anchor="nw", justify="left", bg="#211c23", fg="#e0d4dc",
                       font=("Microsoft YaHei UI", 10), wraplength=588)
     reason.pack(fill="x", padx=24, pady=(4, 12))
+    setup_button = tk.Button(root, command=lambda: install_game_bridge(), bg="#64374f",
+                             activebackground="#804964", fg="#fff6eb", activeforeground="#fff6eb",
+                             font=("Microsoft YaHei UI", 10, "bold"), relief="flat", padx=12, pady=5)
     drink_summary = tk.Label(root, anchor="nw", justify="left", bg="#211c23", fg="#d3b996",
                              font=("Microsoft YaHei UI", 9), wraplength=588)
 
@@ -387,6 +390,29 @@ def show_advisor(state_path, history=None):
                 cell.configure(text=value, bg=background, fg="#f8d6e5" if preferred else "#fff6eb",
                                font=("Microsoft YaHei UI", 10, "bold" if preferred else "normal"))
 
+    def show_connection():
+        try:
+            installed = bridge_is_installed(state_path.parent)
+        except OSError:
+            installed = False
+        if installed:
+            status.configure(text="游戏接口已安装")
+            decision = Decision("等待游戏数据", "请从 Steam 启动游戏并进入酒桌。已在酒桌时，可退出游戏并修复接口。",
+                                "等待对局", "")
+            setup_button.configure(text="修复游戏接口")
+        else:
+            status.configure(text="游戏接口未就绪")
+            decision = Decision("安装游戏接口", "游戏退出后，点击下方按钮安装，再从 Steam 启动游戏并进入酒桌。",
+                                "等待对局", "")
+            setup_button.configure(text="安装游戏接口")
+        render(decision)
+        setup_button.pack(anchor="w", padx=24, pady=(0, 12), after=reason)
+
+    def install_game_bridge():
+        setup_bridge(root, state_dir=state_path.parent)
+        if rendered_state is None:
+            show_connection()
+
     def refresh():
         nonlocal rendered_state, last_read_time
         root.after(50, refresh)
@@ -400,9 +426,9 @@ def show_advisor(state_path, history=None):
             return
         rendered_state = state
         if state is None:
-            status.configure(text="等待游戏接口")
-            render(Decision("等待对局数据", "游戏接口送来最新局面后，建议会自动更新。", "等待对局", ""))
+            show_connection()
         else:
+            setup_button.pack_forget()
             status.configure(text=status_text(state))
             decision = advise(state)
             reward = discard_reward(state, decision.discard.required) if decision.discard else ""

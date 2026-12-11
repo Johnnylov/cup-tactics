@@ -15,10 +15,12 @@
 ## 快速开始
 
 1. 从 [Releases](https://github.com/Johnnylov/cup-tactics/releases/latest) 下载 `CupTactics-Windows-x64.zip`，完整解压到一个文件夹。
-2. 先关闭游戏，再双击 `Install-Bridge.cmd`。安装工具会尝试定位 Steam 游戏目录，找不到时会打开目录选择窗口。
-3. 从 Steam 启动游戏并进入酒桌，双击解压后的 `CupTactics.exe`。助手会自动跟随对局阶段。
+2. 游戏退出后，双击 `CupTactics.exe`，在窗口里点「安装游戏接口」。助手会尝试定位 Steam 游戏目录，需要手动选择时会打开目录选择窗口。
+3. 安装完成后，从 Steam 启动游戏并进入酒桌。杯策会自动接入并显示建议。
 
-Windows 包需要 Windows 10 或 11 的 64 位环境。首次安装会在游戏目录配置 UE4SS 4.x 桥接。如果系统阻止写入游戏目录，请检查 Steam 库的写入权限。需要暂停桥接时，关闭游戏，把 `Binaries\Win64\ue4ss\Mods\mods.txt` 内的 `CupTactics : 1` 改为 `CupTactics : 0`，然后重新启动游戏。
+Windows 包需要 Windows 10 或 11 的 64 位环境，并附带 Python 运行时与游戏接口所需的 UE4SS 4.x。升级后如果进了酒桌仍无数据，退出游戏后点「修复游戏接口」，或双击包里的 `Install-Bridge.cmd` 重新安装。如果系统阻止写入游戏目录，请检查 Steam 库的写入权限。
+
+需要暂停桥接时，关闭游戏，把 `Binaries\Win64\ue4ss\Mods\mods.txt` 内的 `CupTactics : 1` 改为 `CupTactics : 0`，然后重新启动游戏。
 
 从源码运行需要 Python 3.13 和 Tk。已安装 UE4SS 4.x 时，可以用 `python advisor.py --install-bridge` 安装桥接，再用 `python advisor.py` 启动。要在 Windows 重建发行包，可以运行以下命令。
 
