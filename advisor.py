@@ -14,7 +14,8 @@ from install_bridge import bridge_is_installed, data_directory, run_setup, setup
 CUP_HEADERS = ("杯位", "酒强", "建议选择率", "预计赢", "预计输", "预计平", "继续率")
 COIN_CAP = 999
 MAX_STATE_SIZE = 16_384
-HISTORY_STAGES = frozenset(("offer", "cards", "trick", "pick", "settling", "rule", "discard", "between_matches"))
+CUP_STAGES = frozenset(("offer", "cards", "trick", "card_result", "pick"))
+HISTORY_STAGES = CUP_STAGES | {"settling", "rule", "discard", "between_matches"}
 
 
 def percent(value):
@@ -432,7 +433,7 @@ def show_advisor(state_path, history=None):
             status.configure(text=status_text(state))
             decision = advise(state)
             reward = discard_reward(state, decision.discard.required) if decision.discard else ""
-            drinks = public_drink_text(state) if state.get("stage") in ("offer", "cards", "pick", "trick") else ""
+            drinks = public_drink_text(state) if state.get("stage") in CUP_STAGES else ""
             notes_text = "表格是本轮预测，区间覆盖梵每种可能的选杯。"
             offsets = [effect["value"] for effect in state.get("player_drink_effects") or ()
                        if effect.get("kind") == "add"]
@@ -482,7 +483,7 @@ def main():
         print(decision.action, decision.explanation, sep="\n")
         if state.get("wallet"):
             print(status_text(state))
-        if state.get("stage") in ("offer", "cards", "pick", "trick") and state.get("public_drinks"):
+        if state.get("stage") in CUP_STAGES and state.get("public_drinks"):
             print(public_drink_text(state))
         if decision.rule:
             rule = decision.rule

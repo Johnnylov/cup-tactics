@@ -976,6 +976,23 @@ def flip_play(assignments, scores, slots=CUP_PREFERENCE):
     return max(options, key=lambda option: (-option[1], option[2], option[4]))
 
 
+def advise_card_result(state):
+    known = state.get("known_cups") or ()
+    revealed = "、".join(f"{name} {amount:+d}" for name, amount in zip(CUP_LABELS, known) if type(amount) is int)
+    if not state.get("unresolved_glass_change") and revealed:
+        preview = advise(state | {"stage": "pick"})
+        if preview.cups or preview.action.startswith("选已知安全的"):
+            preferred = next((cup.name for cup in preview.cups if cup.preferred), None)
+            hint = f"按当前酒强，开放选杯后可优先考虑{preferred}。" if preferred else preview.explanation
+            return Decision("酒诡结果已更新", hint, "", "", preview.cups)
+    reason = "游戏尚未开放下一次选择。"
+    if state.get("unresolved_glass_change"):
+        reason = "改酒结果尚未揭晓。游戏显示新酒强后会更新概率。"
+    elif revealed:
+        reason += f" 已揭晓 {revealed}。"
+    return Decision("酒诡演出中", reason, "", "")
+
+
 def advise_selected_trick(state):
     trick = state.get("trick") or {}
     cid = trick.get("id")
@@ -984,7 +1001,7 @@ def advise_selected_trick(state):
     if trick.get("coinflip"):
         return Decision("完成抛硬币", f"{label}会把目标杯变成水或烈酒。等结果在游戏里出现后再选饮用杯。", "", "")
     if cid is None:
-        return Decision("等待出牌结算", "等游戏显示牌的结果或开放下一次选择。", "", "")
+        return advise_card_result(state)
 
     slots = tuple(index for index in CUP_PREFERENCE if not trick.get("targetable") or
                   index + 1 in trick["targetable"])
@@ -1496,6 +1513,8 @@ def advise(state):
         return advise_discard(state)
     if stage == "trick":
         return advise_selected_trick(state)
+    if stage == "card_result":
+        return advise_card_result(state)
     if stage == "between_matches":
         return Decision("对局已结束", "在酒吧可以查看灵魂价格和局后升级。", "", "")
     if stage == "settling":

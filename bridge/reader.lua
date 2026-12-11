@@ -32,7 +32,7 @@ local function publish(body)
     if lastBody == body and now == lastPublish then return end
     local pending = statePath .. ".next"
     local stream = assert(io.open(pending, "wb"))
-    local written = stream:write('{"schema":1,"reader_version":28,"perspective":"player",', body, '}\n')
+    local written = stream:write('{"schema":1,"reader_version":29,"perspective":"player",', body, '}\n')
     if not stream:close() or not written then return end
     os.remove(statePath)
     if os.rename(pending, statePath) then lastBody, lastPublish = body, now end
@@ -427,6 +427,7 @@ local targetingEffects = {
 local activeTurn, activeDirector, publicOffer, publicDrinks, publicAsta, unresolvedDynamic
 local changes, seenGlasses, seenDrinkIds, pendingChange
 local hadPickInput = false
+local hadTrickInput = false
 local pairInProgress = false
 local firstPairSlot
 local pairReductionChance
@@ -543,8 +544,8 @@ local function current_trick(subsystem, cups, selecting, cardsVisible, skills, s
     local coin = FindFirstOf("WB_CoinFlip_C")
     local coinflip = (not cardId or cardId == 8) and subsystem.bIsRecoverCoinFlip ~= true and visible(coin)
     if coinflip and not cardId then cardId = 8 end
-    -- Glass target flags can outlive the card when play returns to the hand or drink selector.
-    if not cardId and (#targetable == 0 or cardsVisible or selecting) then return nil end
+    -- Glass target flags survive the target confirmation. They cannot identify an active card.
+    if not cardId then return nil end
     if cardId == 7 and #targetable == 0 then return nil end
     if cardId == 2 and not selecting and #targetable == 0 and not valid(item) then return nil end
     if cardId == 5 and not selecting and not valid(item) then return nil end
@@ -588,9 +589,19 @@ local function record_glass_result(slot, before, after, cardId, drinkId, multipl
         drinkId = drinkId, multiplier = multiplier, priorDrinkId = priorDrinkId}
 end
 
-local function observe_glasses(trick, firstTrick, revealed, revealedIds)
+local function observe_glasses(trick, firstTrick, revealed, revealedIds, showingResult)
     if trick and alters_drink(trick.id) then
-        if not pendingChange then pendingChange = {before = seenGlasses, beforeIds = seenDrinkIds, cardId = trick.id} end
+        if not pendingChange then
+            if trick.coinflip then
+                -- A connection made at the coin prompt can already see earlier checks.
+                for index, abv in pairs(revealed) do
+                    if seenGlasses[index] == nil then
+                        seenGlasses[index], seenDrinkIds[index] = abv, revealedIds[index]
+                    end
+                end
+            end
+            pendingChange = {before = seenGlasses, beforeIds = seenDrinkIds, cardId = trick.id}
+        end
         pendingChange.multiplier = trick.multiplier or pendingChange.multiplier
         pendingChange.target = trick.changeTarget or (#trick.selected == 1 and trick.selected[1])
             or pendingChange.target
@@ -599,8 +610,6 @@ local function observe_glasses(trick, firstTrick, revealed, revealedIds)
     end
 
     if pendingChange then
-        -- The target flags can linger after the coin UI closes while the result is still hidden.
-        if trick and not trick.id then return end
         local before = pendingChange.before
         local target = pendingChange.target
         if not target then
@@ -609,6 +618,10 @@ local function observe_glasses(trick, firstTrick, revealed, revealedIds)
                 if abv ~= before[index] then candidates[#candidates + 1] = index end
             end
             target = #candidates == 1 and candidates[1] or nil
+        end
+        if showingResult and pendingChange.confirmed and (not target or revealed[target] == nil
+            or (revealed[target] == before[target] and revealedIds[target] == pendingChange.beforeIds[target])) then
+            return
         end
         if target and revealed[target] ~= nil then
             record_glass_result(target, before[target], revealed[target], pendingChange.cardId, revealedIds[target],
@@ -702,7 +715,7 @@ local function poll()
     if turn ~= activeTurn or game ~= activeDirector then
         activeTurn, activeDirector, publicOffer, publicDrinks = turn, game, nil, nil
         publicAsta, unresolvedDynamic = nil, false
-        hadPickInput = false
+        hadPickInput, hadTrickInput = false, false
         lastPlayable = nil
         bellInProgress, bellChance = false, nil
         pairInProgress, firstPairSlot = was_selecting_pair(game, turn)
@@ -728,7 +741,7 @@ local function poll()
         boardActive = boardAbility ~= nil
         if boardActive and visible(offerChoice) then
             stage = "offer"
-            hadPickInput = false
+            hadPickInput, hadTrickInput = false, false
             bellInProgress, bellChance = false, nil
             pairReductionChance = nil
             if pairInProgress then
@@ -753,8 +766,19 @@ local function poll()
                 local cardsVisible = cardInput and visible(cardsWidget) and not cardsWidget.bDiscardMode
                 trick = current_trick(subsystem, glasses, selecting, cardsVisible, skills,
                     pairAbility ~= nil or (selecting and (doubleDrink or pairInProgress)), selecting and bellInProgress)
-                if trick then
+                if cardsVisible and not (trick and trick.coinflip) then
+                    trick = nil
+                    stage = "cards"
+                    hadTrickInput = false
+                    bellInProgress, bellChance = false, nil
+                    if pairInProgress and not doubleDrink then
+                        pairInProgress, firstPairSlot = false, nil
+                        pairReductionChance = nil
+                        os.remove(pairPath)
+                    end
+                elseif trick then
                     stage = "trick"
+                    hadTrickInput = true
                     if trick.id == 4 or trick.id == 8 then
                         local abilityClass = trick.id == 4 and "GA_SkillEffect_SelectGlass_MultiplyAlcohol_C"
                             or "GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C"
@@ -778,16 +802,11 @@ local function poll()
                             trick.selected[1] = firstPairSlot
                         end
                     end
-                elseif cardsVisible then
-                    stage = "cards"
-                    bellInProgress, bellChance = false, nil
-                    if pairInProgress and not doubleDrink then
-                        pairInProgress, firstPairSlot = false, nil
-                        pairReductionChance = nil
-                        os.remove(pairPath)
-                    end
                 elseif selecting then
                     stage = "pick"
+                    hadTrickInput = false
+                elseif cardInput and hadTrickInput then
+                    stage = "card_result"
                 end
             elseif hadPickInput then
                 stage = "settling"
@@ -868,7 +887,7 @@ local function poll()
     local trickSettlementKnown = trick ~= nil and standard
         and (trick.id == 2 or trick.id == 4 or trick.id == 5 or trick.id == 6)
     local firstTrick = subsystem.FirstUsedTrickSkillItemID
-    local readCups = stage == "cards" or stage == "pick" or stage == "trick"
+    local readCups = stage == "cards" or stage == "pick" or stage == "trick" or stage == "card_result"
 
     local offers, known, revealed = nil, {"null", "null", "null"}, {}
     local knownDrinks, revealedIds = {"null", "null", "null"}, {}
@@ -898,7 +917,7 @@ local function poll()
                 end
             end
         end
-        observe_glasses(trick, firstTrick, revealed, revealedIds)
+        observe_glasses(trick, firstTrick, revealed, revealedIds, stage == "card_result")
     end
     if readCups and (pairInProgress or doubleDrink or firstTrick == 2 or firstTrick == 5 or firstTrick == 6
         or (firstTrick == 9 and not redirect)) then
@@ -937,8 +956,8 @@ local function poll()
         .. ',"offers":[' .. table.concat(offers or {}, ',') .. '],"known_cups":[' .. table.concat(known, ',') .. ']'
         .. ',"known_drinks":[' .. table.concat(knownDrinks, ',') .. ']'
         .. ',"glass_changes":' .. glass_changes_json() .. ',"unresolved_glass_change":'
-        .. json((pendingChange and pendingChange.confirmed == true
-            and (not trick or not trick.id)) or (not pendingChange and alters_drink(firstTrick) and #changes == 0))
+        .. json((pendingChange and pendingChange.confirmed == true and not trick)
+            or (not pendingChange and alters_drink(firstTrick) and #changes == 0))
         .. ',"public_drinks":[' .. table.concat(publicDrinks or {}, ',') .. ']'
         .. ',"unresolved_dynamic_drink":' .. json(unresolvedDynamic == true)
         .. ',"hand_count":' .. json(handCount)
