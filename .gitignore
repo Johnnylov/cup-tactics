@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.spec
+.venv/
+build/
+dist/
+vendor/
+*.log
+*.zip
+state-v*.json
+round-history*.jsonl
+double-drink-round.txt
+advisor-window.lock

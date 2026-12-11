@@ -1,0 +1,932 @@
+local directory = ...
+local statePath = directory .. "/state-v11.json"
+local pairPath = directory .. "/double-drink-round.txt"
+local lastBody, lastPublish = nil, 0
+local coinCap = 999
+local activeAbilities = {}
+
+local function valid(object)
+    return object and object.IsValid and object:IsValid()
+end
+
+local function query(object, method, ...)
+    if not valid(object) then return nil end
+    local ok, result = pcall(object[method], object, ...)
+    if ok then return result end
+end
+
+local function json(value)
+    if value == nil then return "null" end
+    local kind = type(value)
+    if kind == "boolean" or kind == "number" then return tostring(value) end
+    local escaped = value:gsub('[%z\1-\31\\"]', function(char)
+        if char == '"' then return '\\"' end
+        if char == '\\' then return '\\\\' end
+        return string.format('\\u%04x', char:byte())
+    end)
+    return '"' .. escaped .. '"'
+end
+
+local function publish(body)
+    local now = os.time()
+    if lastBody == body and now == lastPublish then return end
+    local pending = statePath .. ".next"
+    local stream = assert(io.open(pending, "wb"))
+    local written = stream:write('{"schema":1,"reader_version":26,"perspective":"player",', body, '}\n')
+    if not stream:close() or not written then return end
+    os.remove(statePath)
+    if os.rename(pending, statePath) then lastBody, lastPublish = body, now end
+end
+
+local function visible(widget)
+    return query(widget, "IsInViewport") == true and query(widget, "IsVisible") == true
+end
+
+local function active_ability(className, directorAddress)
+    local ability = activeAbilities[className]
+    if valid(ability) and ability.bIsActive == true then return ability end
+    for _, candidate in ipairs(FindAllOf(className) or {}) do
+        if valid(candidate) and candidate.bIsActive == true then
+            local owner = candidate:GetOuter()
+            if valid(owner) and owner:GetAddress() == directorAddress then
+                activeAbilities[className] = candidate
+                return candidate
+            end
+        end
+    end
+    activeAbilities[className] = nil
+end
+
+local function rule_fields(rule, description)
+    local increase
+    if rule.SkillItemID == 9 and description then
+        increase = tonumber(description:gsub("＋", "+"):match("%+%s*(%d+)"))
+    end
+    return '"id":' .. json(rule.SkillItemID) .. ',"name":' .. json(rule.ItemName:ToString())
+        .. ',"description":' .. json(description) .. ',"threshold_increase":' .. json(increase)
+end
+
+local function rule_choice(ability, progress, subsystem)
+    if not ability then return nil end
+    local choice = ability.WB_Choise
+    local rule = ability["Fam Skill Data"]
+    if not visible(choice) or not valid(rule) then return nil end
+
+    local description
+    local widget = ability.WB_Skill
+    if valid(widget) and valid(widget.Dialogue) then
+        local text = query(widget.Dialogue["00_Text_Main"], "GetText")
+        if text then description = text:ToString() end
+    end
+    local cost = choice.UseMoney and choice.UseMoneyCount or 0
+    local coins = progress.CurrentCoins
+    local canRefresh = cost <= coins and query(choice.NavButtonLeft, "GetIsEnabled") ~= false
+    local main, partner = subsystem.LastSuggestedFamSkill, subsystem.LastSuggestedFamSkillPartner
+    local partnerJson = "null"
+    if valid(main) and main.SkillItemID == rule.SkillItemID and valid(partner)
+        and partner.SkillItemID ~= rule.SkillItemID
+        and query(choice.HelpNav_FamTrick2, "IsVisible") == true then
+        partnerJson = '{' .. rule_fields(partner) .. '}'
+    end
+    return '{' .. rule_fields(rule, description)
+        .. ',"refresh_cost":' .. json(cost) .. ',"coins":' .. json(coins)
+        .. ',"can_refresh":' .. json(canRefresh)
+        .. ',"partner":' .. partnerJson .. '}'
+end
+
+-- These rules change the public offer, the wallet or the hand, while the
+-- ordinary comparison of displayed alcohol with the current limits still holds.
+local rulesWithOrdinarySettlement = {}
+for _, name in ipairs({
+    "酒后水", "水追", "water chaser", "地狱生命之水", "地狱烈酒", "hellspirytus",
+    "混沌诡计", "混乱把戏", "chaos trick", "殊死一搏", "突然死亡", "骤死", "sudden death",
+    "末日", "末日决战", "armageddon", "限制", "limit", "宿醉", "hangover",
+    "诡计税", "酒诡税", "trick tax",
+}) do
+    rulesWithOrdinarySettlement[name] = true
+end
+
+local lastCallNames = {["终杯宣告"] = true, ["最后召唤"] = true, ["最后通牒"] = true, ["last call"] = true}
+local blessingNames = {["梵的祝福"] = true, ["梵之祝福"] = true, ["femme's blessing"] = true,
+    ["femme’s blessing"] = true}
+local astaNames = {["阿斯塔龙舌兰"] = true, ["阿斯塔奎拉"] = true, ["astaquila"] = true, ["astarquila"] = true}
+
+local function standard_cup_rules(subsystem)
+    local lastCall, blessing = false, false
+    local function check(rule)
+        if not valid(rule) then return true end
+        local id, name = rule.SkillItemID, rule.ItemName:ToString():lower()
+        if lastCallNames[name] then lastCall = true end
+        if blessingNames[name] then blessing = true end
+        return id == 1 or id == 2 or id == 9 or id == 13 or lastCallNames[name] or blessingNames[name]
+            or astaNames[name] or rulesWithOrdinarySettlement[name]
+    end
+    if not check(subsystem.CurrentFamSkill) then return false end
+    local rules = subsystem.CurrentFamSkills
+    for index = 1, #rules do
+        if not check(rules[index]) then return false end
+    end
+    return true, lastCall, blessing
+end
+
+local function status_json(status)
+    return '{"intoxication":' .. json(status.AlcoholCurrent) .. ',"limit":' .. json(status.AlcoholMax)
+        .. ',"busted":' .. json(status.bBusted) .. '}'
+end
+
+local function item_slots(items, cards)
+    local ok, count = pcall(function() return #items end)
+    if not ok then return nil end
+    local byName = {}
+    for index = 1, count do
+        local item = items[index]
+        if valid(item) then byName[item:GetFullName()] = true end
+    end
+    local slots = {}
+    for index = 1, #cards do
+        local card = cards[index]
+        if valid(card) and byName[card:GetFullName()] then
+            slots[#slots + 1] = tostring(index)
+        end
+    end
+    if count > 0 and #slots == 0 then return nil end
+    return '[' .. table.concat(slots, ',') .. ']'
+end
+
+local extraDiscardWidget, discardScanDelay = nil, 0
+
+local function discard_widget(cardsWidget)
+    if visible(cardsWidget) and cardsWidget.bDiscardMode == true then return cardsWidget end
+    if visible(extraDiscardWidget) and extraDiscardWidget.bDiscardMode == true then return extraDiscardWidget end
+    extraDiscardWidget = nil
+    if discardScanDelay > 0 then
+        discardScanDelay = discardScanDelay - 1
+        return nil
+    end
+    discardScanDelay = 4
+    for _, widget in ipairs(FindAllOf("BCS_HandCardsWidget") or {}) do
+        if visible(widget) and widget.bDiscardMode == true then
+            extraDiscardWidget = widget
+            return widget
+        end
+    end
+end
+
+local function discard_json(widget, cards)
+    local selection = widget.DiscardSelection
+    if not valid(selection) then return "null", nil, nil end
+    local required, selected = query(selection, "GetRequiredCount"), query(selection, "GetSelectedCount")
+    return '{"required":' .. json(required) .. ',"selected":' .. json(selected)
+        .. ',"available_slots":' .. (item_slots(selection.AvailableItems, cards) or "null")
+        .. ',"selected_slots":' .. (item_slots(selection.SelectedItems, cards) or "null") .. '}', required, selected
+end
+
+local function card_rank_status(card, rank, intoxication, limit, restriction)
+    if type(rank) ~= "number" or type(intoxication) ~= "number" or type(limit) ~= "number"
+        or card.bRequiredAlcoholIsPercentage
+        or not restriction or restriction.RequiredAlcoholMultiplier ~= 1
+        or restriction.RequiredAlcoholAddition ~= 0 then return nil end
+    local thresholds = card.RankRequiredAlcohol
+    if not thresholds then return nil end
+    local offset = card.RankRequiredAlcoholMode == 1 and limit or 0
+    local reached, nextThreshold
+    for index = 0, math.min(3, rank, #thresholds - 1) do
+        local threshold = thresholds[index + 1]
+        if type(threshold) == "number" then
+            threshold = math.max(0, offset + threshold)
+            if intoxication < threshold then
+                nextThreshold = threshold
+                break
+            end
+            reached = index
+        end
+    end
+    return reached, nextThreshold
+end
+
+local function hand_json(subsystem, progress, cardsWidget, stage, playerStatus, restriction)
+    local entries = {}
+    local playable = {}
+    local cards = progress.CurrentSkillItems
+    local available = {}
+    if stage == "cards" then
+        local activatable = cardsWidget.ActivatableSkillDatas
+        for index = 1, #activatable do
+            local card = activatable[index]
+            if valid(card) then available[card:GetFullName()] = true end
+        end
+    end
+
+    for index = 1, #cards do
+        local card = cards[index]
+        if valid(card) then
+            if card.bIsFaceDown then
+                entries[#entries + 1] = '{"slot":' .. json(index) .. ',"face_down":true,"usable":false}'
+            else
+                local id = card.SkillItemID
+                local rank = query(progress, "GetSkillRankByAsset", card)
+                local usable = false
+                if stage == "cards" and not card.bIsSealed then
+                    local outReason = {}
+                    usable = query(subsystem, "CanUseTrick", card, outReason)
+                    if type(usable) ~= "boolean" then usable = available[card:GetFullName()] == true end
+                end
+                local effectiveRank, nextThreshold
+                if stage == "cards" and type(id) == "number" and id >= 1 and id <= 10 then
+                    effectiveRank, nextThreshold = card_rank_status(card, rank,
+                        playerStatus.AlcoholCurrent, playerStatus.AlcoholMax, restriction)
+                end
+                if usable and (id == 1 or id == 2 or id == 4 or id == 5 or id == 9) then
+                    local entry = playable[id] or {count = 0, rank = effectiveRank}
+                    entry.count = entry.count + 1
+                    playable[id] = entry
+                end
+                entries[#entries + 1] = '{"slot":' .. json(index) .. ',"id":' .. json(id)
+                    .. ',"name":' .. json(card.ItemName:ToString())
+                    .. ',"rank_index":' .. json(type(rank) == "number" and rank or nil)
+                    .. ',"effective_rank":' .. json(effectiveRank)
+                    .. ',"next_rank_intoxication":' .. json(nextThreshold)
+                    .. ',"required_intoxication":' .. json(card.RequiredAlcohol)
+                    .. ',"percentage_requirement":' .. json(card.bRequiredAlcoholIsPercentage)
+                    .. ',"sealed":' .. json(card.bIsSealed)
+                    .. ',"requires_unopened_glass":' .. json(card.bRequiresUnopenedGlass)
+                    .. ',"usable":' .. json(usable) .. '}'
+            end
+        end
+    end
+    return '[' .. table.concat(entries, ',') .. ']', playable
+end
+
+local effectsWithoutDrinkChanges = {
+    BCS_SkillEffect_ActivateDirectorAbility_Fam = true,
+    -- Cool Off changes the live status when it executes; its effect records can
+    -- stay registered afterward, including when the player cancels the card.
+    BP_SkillEffect_AddAlcoholToPlayer_C = true,
+    BP_SkillEffect_AddAlcoholMax_C = true,
+    BP_SkillEffect_AddDrawCardByAlcoh_C = true,
+    BP_SkillEffect_AddDrawCard_C = true,
+    BP_SkillEffect_ChangeOtherCardRandom_C = true,
+    BP_SkillEffect_SelectGlassTwice_C = true,
+    BP_SkillEffect_ReduceAlcoholResultRandom_C = true,
+    BP_SkillEffect_SelectGlassTwice_Fam_C = true,
+    BP_SkillEffect_RemoveGlass_C = true,
+    BP_SkillEffect_ClearCards_C = true,
+    BP_SkillEffect_GiveDeltaAlcohol_C = true,
+}
+
+local offsetEffects = {
+    BCS_DrinkResultEffect_AddAlcohol = true,
+    BP_DrinkResultEffect_AddAlcohol_C = true,
+}
+
+local function read_drink_effects(status, isFemme)
+    local adjustments, reverse, overkill, redirect = {}, false, false, false
+    local effects = status.DrinkResultEffects
+    for index = 1, #effects do
+        local effect = effects[index]
+        if valid(effect) then
+            local owner = effect.OwnerSkillItem
+            if valid(owner) and owner.bIsFaceDown == true then return nil end
+            local class = effect:GetClass():GetFName():ToString()
+            if offsetEffects[class] and type(effect.Value) == "number" then
+                adjustments[#adjustments + 1] = '{"kind":"add","value":' .. json(effect.Value) .. '}'
+            elseif class == "BP_DrinkResultEffect_MultiplyAlco_C" and type(effect.Multiplier) == "number" then
+                adjustments[#adjustments + 1] = '{"kind":"multiply","value":' .. json(effect.Multiplier) .. '}'
+            elseif class == "BCS_DrinkResultEffect_InvertAlcohol" then
+                adjustments[#adjustments + 1] = '{"kind":"invert"}'
+                if isFemme then reverse = not reverse end
+            elseif class == "BCS_DrinkResultEffect_OverkillOnly" and isFemme then
+                overkill = true
+            elseif class == "BCS_DrinkResultEffect_GiveDeltaAlcohol" and not isFemme then
+                adjustments[#adjustments + 1] = '{"kind":"redirect"}'
+                redirect = true
+            else
+                return nil
+            end
+        end
+    end
+    return '[' .. table.concat(adjustments, ',') .. ']', reverse, overkill, redirect
+end
+
+local function running_skills(subsystem)
+    local skills, doping, doubleDrink = {}, false, false
+    local effects = subsystem.RunningSkillEffects
+    for index = #effects, 1, -1 do
+        local effect = effects[index]
+        if valid(effect) then
+            local class = effect:GetClass():GetFName():ToString()
+            skills[#skills + 1] = {class = class, effect = effect}
+            doping = doping or class == "BP_SkillEffect_AddDrawCardByAlcoh_C"
+            doubleDrink = doubleDrink or class == "BP_SkillEffect_SelectGlassTwice_C"
+        end
+    end
+    return skills, doping, doubleDrink
+end
+
+local function cup_effects_can_be_compared(subsystem, playerStatus, femmeStatus, skills, aimedEffect)
+    local ruleCovered, lastCall, blessing = standard_cup_rules(subsystem)
+    if not ruleCovered or subsystem.bIsReverseGlassSelect then
+        return false, nil, nil, nil, nil, nil, nil, ruleCovered and "reverse_order" or "rule"
+    end
+    local playerEffects, _, _, redirect = read_drink_effects(playerStatus, false)
+    local femmeEffects, reverseFemme, overkillEffect = read_drink_effects(femmeStatus, true)
+    if not playerEffects or not femmeEffects or (redirect and reverseFemme) then
+        local blocked = not playerEffects and "player_drink_effect" or (not femmeEffects and "femme_drink_effect")
+            or "redirect_with_reverse"
+        return false, nil, nil, nil, nil, nil, nil, blocked
+    end
+    for _, skill in ipairs(skills) do
+        if not effectsWithoutDrinkChanges[skill.class] and skill.class ~= aimedEffect then
+            return false, nil, nil, nil, nil, nil, nil, "card_effect"
+        end
+    end
+    local margin
+    if lastCall or overkillEffect then
+        local settings = subsystem.MainGameRule
+        margin = valid(settings) and settings.OverkillAlcoholMargin or 10
+    end
+    return true, reverseFemme, margin, blessing and 10 or nil, playerEffects, femmeEffects, redirect
+end
+
+local function asta_base(subsystem, femmeStatus)
+    if not valid(femmeStatus) then return nil end
+    local asta, hasMultiplier = false, false
+    local function check(rule)
+        if not valid(rule) then return end
+        local id = rule.SkillItemID
+        local name = rule.ItemName:ToString():lower()
+        asta = asta or astaNames[name] == true
+        hasMultiplier = hasMultiplier or id == 1 or id == 2
+            or name == "双倍" or name == "三倍" or name == "double" or name == "triple"
+    end
+    check(subsystem.CurrentFamSkill)
+    local rules = subsystem.CurrentFamSkills
+    for index = 1, #rules do check(rules[index]) end
+    local amount = femmeStatus.AlcoholCurrent
+    if asta and not hasMultiplier and type(amount) == "number" and amount >= 0 then
+        return math.min(amount, 99)
+    end
+end
+
+local function public_strength(drink, publicAsta)
+    if not drink.bAlcoholFollowsBartender then return drink.Alcohol end
+    -- The unmodified asset uses 1; unexpected overrides need an independently confirmed value.
+    if drink.DrinkID == 120 and (drink.AppliedBlessingCount or 0) == 0
+        and (drink.Alcohol == 1 or drink.Alcohol == publicAsta) then
+        return publicAsta
+    end
+end
+
+local function public_offer(boardAbility, publicAsta)
+    local board = valid(boardAbility) and boardAbility["Drink Board"] or nil
+    if not valid(board) then board = FindFirstOf("BP_DrinkBoard_C") end
+    local offers, descriptions = {}, {}
+    local unresolvedDynamic = false
+    if valid(board) then
+        local drinks = board["Drink Options"]
+        for index = 1, #drinks do
+            local drink = drinks[index]
+            if valid(drink) then
+                local dynamic = drink.bAlcoholFollowsBartender == true
+                local abv = public_strength(drink, publicAsta)
+                unresolvedDynamic = unresolvedDynamic or (dynamic and abv == nil)
+                if abv then offers[#offers + 1] = abv end
+                local reward = drink.AdditionalSpecialSkill
+                descriptions[#descriptions + 1] = '{"name":' .. json(drink.DrinkName:ToString())
+                    .. ',"id":' .. json(drink.DrinkID)
+                    .. ',"reward_card_id":' .. json(valid(reward) and reward.SkillItemID or nil)
+                    .. ',"abv":' .. json(abv) .. ',"dynamic":' .. json(dynamic) .. '}'
+            end
+        end
+    end
+    -- Preserve the public multiset without publishing any order from the board.
+    table.sort(offers)
+    table.sort(descriptions)
+    return #offers == 3 and offers or nil, descriptions, unresolvedDynamic
+end
+
+local glassMethods = {"GetGlassLeft", "GetGlassCenter", "GetGlassRight"}
+local targetingEffects = {
+    BP_SkillEffect_SelectGlass_CheckGlassAlcohol_C = 1,
+    BP_SkillEffect_SelectGlassTwice_C = 2,
+    BP_SkillEffect_SelectGlass_MultiplyAlcohol_C = 4,
+    BP_SkillEffect_SelectGlassTwice_Fam_C = 5,
+    BP_SkillEffect_RemoveGlass_C = 6,
+    BP_SkillEffect_SelectGlass_ChangeDrink_CoinFlip_C = 8,
+}
+local activeTurn, activeDirector, publicOffer, publicDrinks, publicAsta, unresolvedDynamic
+local changes, seenGlasses, seenDrinkIds, pendingChange
+local hadPickInput = false
+local pairInProgress = false
+local firstPairSlot
+local pairReductionChance
+local bellInProgress, bellChance = false, nil
+local bellSuccessByRank = {[0] = 50, 70, 90, 100}
+local pairReductionByRank = {[0] = 0, 10, 25, 50}
+local checkExtraByRank = {[0] = 0, 30, 60, 90}
+local lastPlayable
+local playedMatch = false
+local lastMatch
+local discardWatch, lastDiscard
+
+local function reset_glass_changes()
+    changes, seenGlasses, seenDrinkIds, pendingChange = {}, {}, {}, nil
+end
+
+local function was_selecting_pair(game, turn)
+    local stream = io.open(pairPath, "r")
+    if not stream then return false end
+    local match, recordedTurn, picked = stream:read("*l", "*l", "*l")
+    stream:close()
+    if match ~= game or tonumber(recordedTurn) ~= turn then return false end
+    local slot = tonumber(picked)
+    return true, slot and slot >= 1 and slot <= #glassMethods and slot or nil
+end
+
+local function remember_pair(game, turn, picked)
+    local stream = io.open(pairPath, "w")
+    if not stream then return end
+    stream:write(game, "\n", tostring(turn), "\n", picked and tostring(picked) or "", "\n")
+    stream:close()
+end
+
+local function discards_and_wallet(subsystem, progress, widget)
+    local coins = progress.CurrentCoins
+    local cards = progress.CurrentSkillItems
+    local settings = subsystem.MainGameRule
+    local base = valid(settings) and settings.HandDiscardCoinPerCard or nil
+    local cap = valid(settings) and settings.MaxCoins or coinCap
+    if type(cap) ~= "number" or cap <= 0 then cap = coinCap end
+    local multiplier = subsystem.CoinGainedMultiplier
+    local discard, required, selected, adjusted = "null", nil, nil, nil
+    if widget then
+        discard, required, selected = discard_json(widget, cards)
+        if type(required) == "number" and required > 0 and type(base) == "number" and type(coins) == "number" then
+            adjusted = query(subsystem, "ApplyCoinGainedMultiplier", required * base)
+            discardWatch = {
+                hand = #cards, coins = coins, required = required, selected = selected,
+                base = base, cap = cap, timeout = os.time() + 4,
+                adjusted = adjusted,
+            }
+        end
+    elseif discardWatch then
+        local previous = discardWatch
+        if os.time() > previous.timeout then
+            discardWatch = nil
+        elseif (previous.selected == previous.required or previous.selected == nil)
+            and #cards <= previous.hand - previous.required and type(coins) == "number" then
+            local raw = previous.required * previous.base
+            local room = type(previous.cap) == "number" and math.max(0, previous.cap - previous.coins) or math.huge
+            local actual = coins - previous.coins
+            if actual == math.min(raw, room)
+                or (type(previous.adjusted) == "number" and actual == math.min(previous.adjusted, room)) then
+                lastDiscard = '{"count":' .. json(previous.required) .. ',"coins":' .. json(actual)
+                    .. ',"before":' .. json(previous.coins) .. ',"after":' .. json(coins) .. '}'
+                discardWatch = nil
+            end
+        end
+    end
+    local wallet = '{"coins":' .. json(coins) .. ',"discard_per_card":' .. json(base)
+        .. ',"coin_cap":' .. json(cap) .. ',"gain_multiplier":' .. json(multiplier)
+        .. ',"discard_reward_count":' .. json(required) .. ',"discard_reward_adjusted":' .. json(adjusted)
+        .. ',"trick_cost":' .. json(query(subsystem, "GetTrickUseCoinCost"))
+        .. ',"last_discard":' .. (lastDiscard or 'null') .. '}'
+    return discard, wallet
+end
+
+local function current_trick(subsystem, cups, selecting, cardsVisible, skills, selectingPair, selectingBell)
+    local item = subsystem.TrickCancelSkillItem
+    local cardId = valid(item) and item.SkillItemID or nil
+    local targetable, selected, opened = {}, {}, {}
+    for index = 1, #glassMethods do
+        local cup = cups[index]
+        if valid(cup) then
+            if cup.WaitSelectForSkill == true then targetable[#targetable + 1] = index end
+            if cup.IsSelected == true then selected[#selected + 1] = index end
+            if cup.bIsOpenedToPlayer == true then opened[#opened + 1] = index end
+        end
+    end
+    local successPercent, multiplier, checkExtra
+    if selectingPair then cardId = 2 end
+    if not cardId and selectingBell then cardId = 5 end
+    if (not cardId and (#targetable > 0 or selecting or not cardsVisible))
+        or cardId == 1 or cardId == 5 or cardId == 4 then
+        for _, skill in ipairs(skills) do
+            local id = targetingEffects[skill.class]
+            if id and (not cardId or id == cardId) then
+                cardId = id
+                if id == 5 and type(skill.effect.RandomPercent) == "number" then
+                    successPercent = skill.effect.RandomPercent
+                end
+                if id == 4 and type(skill.effect.Multiply) == "number" then
+                    multiplier = skill.effect.Multiply
+                end
+                if id == 1 and type(skill.effect.RandomAdditionlalChance) == "number" then
+                    checkExtra = skill.effect.RandomAdditionlalChance
+                end
+                break
+            end
+        end
+    end
+    local firstTrick = subsystem.FirstUsedTrickSkillItemID
+    if not cardId and selecting and (firstTrick == 2 or firstTrick == 5) then cardId = firstTrick end
+    local coin = FindFirstOf("WB_CoinFlip_C")
+    local coinflip = (not cardId or cardId == 8) and subsystem.bIsRecoverCoinFlip ~= true and visible(coin)
+    if coinflip and not cardId then cardId = 8 end
+    if not cardId and #targetable == 0 then return nil end
+    if cardId == 7 and #targetable == 0 then return nil end
+    if cardId == 2 and not selecting and #targetable == 0 and not valid(item) then return nil end
+    if cardId == 5 and not selecting and not valid(item) then return nil end
+    if cardId == 6 and #targetable == 0 and not valid(item) then return nil end
+    if cardId == 2 and selecting and #targetable == 0 then
+        for index = 1, #glassMethods do
+            local cup = cups[index]
+            if valid(cup) and cup.IsSelected ~= true then targetable[#targetable + 1] = index end
+        end
+    end
+    return {
+        id = cardId,
+        name = valid(item) and item.SkillItemID == cardId and not item.bIsFaceDown and item.ItemName:ToString() or nil,
+        targetable = targetable, selected = selected, opened = opened, coinflip = coinflip, success = successPercent,
+        multiplier = multiplier, checkExtra = checkExtra,
+    }
+end
+
+local function trick_json(trick)
+    if not trick then return "null" end
+    return '{"id":' .. json(trick.id) .. ',"name":' .. json(trick.name)
+        .. ',"targetable":[' .. table.concat(trick.targetable, ',') .. ']'
+        .. ',"selected":[' .. table.concat(trick.selected, ',') .. ']'
+        .. ',"opened":[' .. table.concat(trick.opened, ',') .. ']'
+        .. ',"success_percent":' .. json(trick.success)
+        .. ',"check_extra_percent":' .. json(trick.checkExtra)
+        .. ',"pair_reduction_percent":' .. json(trick.pairReduction)
+        .. ',"multiplier":' .. json(trick.multiplier)
+        .. ',"followup_blessings":' .. json(trick.followupBlessings)
+        .. ',"followup_bell_rank":' .. json(trick.followupBellRank)
+        .. ',"followup_kiss":' .. json(trick.followupKiss)
+        .. ',"coinflip":' .. json(trick.coinflip) .. '}'
+end
+
+local function alters_drink(id)
+    return id == 4 or id == 8
+end
+
+local function record_glass_result(slot, before, after, cardId, drinkId, multiplier, priorDrinkId)
+    changes[#changes + 1] = {slot = slot, before = before, after = after, cardId = cardId,
+        drinkId = drinkId, multiplier = multiplier, priorDrinkId = priorDrinkId}
+end
+
+local function observe_glasses(trick, firstTrick, revealed, revealedIds)
+    if trick and alters_drink(trick.id) then
+        if not pendingChange then pendingChange = {before = seenGlasses, beforeIds = seenDrinkIds, cardId = trick.id} end
+        pendingChange.multiplier = trick.multiplier or pendingChange.multiplier
+        pendingChange.target = trick.changeTarget or (#trick.selected == 1 and trick.selected[1])
+            or pendingChange.target
+        pendingChange.confirmed = pendingChange.confirmed or pendingChange.target ~= nil or trick.coinflip
+        return
+    end
+
+    if pendingChange then
+        -- The target flags can linger after the coin UI closes while the result is still hidden.
+        if trick and not trick.id then return end
+        local before = pendingChange.before
+        local target = pendingChange.target
+        if not target then
+            local candidates = {}
+            for index, abv in pairs(revealed) do
+                if abv ~= before[index] then candidates[#candidates + 1] = index end
+            end
+            target = #candidates == 1 and candidates[1] or nil
+        end
+        if target and revealed[target] ~= nil then
+            record_glass_result(target, before[target], revealed[target], pendingChange.cardId, revealedIds[target],
+                pendingChange.multiplier, pendingChange.beforeIds[target])
+        elseif target and pendingChange.multiplier then
+            record_glass_result(target, before[target], nil, pendingChange.cardId, nil, pendingChange.multiplier,
+                pendingChange.beforeIds[target])
+        elseif pendingChange.confirmed then
+            return
+        end
+        pendingChange = nil
+    elseif (alters_drink(firstTrick) or #changes > 0) and publicOffer then
+        if firstTrick == 8 and #changes == 0 then
+            -- The coin result opens its target. If it was the first card and only one
+            -- glass has been opened, this also works when attaching after resolution.
+            local slot, strength = next(revealed)
+            if slot and not next(revealed, slot) and (strength == -3 or strength == 9) then
+                record_glass_result(slot, nil, strength, 8, revealedIds[slot])
+            end
+        end
+        -- A reader attached after a card resolves can still use any publicly
+        -- revealed strength that did not exist in the starting wine group.
+        local inOffer = {}
+        for _, abv in ipairs(publicOffer) do inOffer[abv] = true end
+        local edited = {}
+        for _, change in ipairs(changes) do edited[change.slot] = change.after end
+        for index, abv in pairs(revealed) do
+            local before = seenGlasses[index]
+            if edited[index] ~= abv and ((before ~= nil and before ~= abv) or not inOffer[abv]) then
+                record_glass_result(index, seenGlasses[index], abv)
+            end
+        end
+    end
+    local current = {}
+    for index, abv in pairs(seenGlasses) do current[index] = abv end
+    for index, abv in pairs(revealed) do current[index] = abv end
+    seenGlasses = current
+    local currentIds = {}
+    for index, id in pairs(seenDrinkIds) do currentIds[index] = id end
+    for index, id in pairs(revealedIds) do currentIds[index] = id end
+    seenDrinkIds = currentIds
+end
+
+local function glass_changes_json()
+    local list = {}
+    for _, change in ipairs(changes) do
+        list[#list + 1] = '{"slot":' .. json(change.slot) .. ',"before":' .. json(change.before)
+            .. ',"after":' .. json(change.after) .. ',"multiplier":' .. json(change.multiplier)
+            .. ',"card_id":' .. json(change.cardId) .. ',"drink_id":' .. json(change.drinkId)
+            .. ',"before_drink_id":' .. json(change.priorDrinkId) .. '}'
+    end
+    return '[' .. table.concat(list, ',') .. ']'
+end
+
+local subsystem, progress
+
+local function poll()
+    if not valid(subsystem) then subsystem = FindFirstOf("BCS_MainGameSubsystem") end
+    if not valid(progress) then progress = FindFirstOf("BCS_PlayerProgressSubsystem") end
+    if not valid(subsystem) or subsystem.bIsGamePhase ~= true then
+        if activeDirector then
+            activeDirector = nil
+            activeAbilities = {}
+        end
+        local stage = playedMatch and "between_matches" or "waiting"
+        local coins = valid(progress) and progress.CurrentCoins or nil
+        publish('"stage":' .. json(stage) .. ',"match":' .. json(lastMatch) .. ',"wallet":{"coins":' .. json(coins)
+            .. ',"coin_cap":' .. json(coinCap) .. '}')
+        return
+    end
+    playedMatch = true
+    local director = subsystem.MainGameDirector
+    local player = subsystem.Player
+    local femme = subsystem.Bartender
+    if not valid(director) or not valid(player) or not valid(femme) or not valid(progress) then
+        publish('"stage":"waiting"')
+        return
+    end
+
+    local cardsWidget = director.HandCardsWidget
+    local playerStatus, femmeStatus = player.DrinkerStatus, femme.DrinkerStatus
+    local turn = subsystem.CurrentTurn
+    local game = director:GetFullName()
+    lastMatch = game
+    local directorAddress = director:GetAddress()
+    if game ~= activeDirector then
+        discardWatch, lastDiscard = nil, nil
+        extraDiscardWidget, discardScanDelay = nil, 0
+        activeAbilities = {}
+    end
+    if turn ~= activeTurn or game ~= activeDirector then
+        activeTurn, activeDirector, publicOffer, publicDrinks = turn, game, nil, nil
+        publicAsta, unresolvedDynamic = nil, false
+        hadPickInput = false
+        lastPlayable = nil
+        bellInProgress, bellChance = false, nil
+        pairInProgress, firstPairSlot = was_selecting_pair(game, turn)
+        pairReductionChance = nil
+        reset_glass_changes()
+    end
+    local proposedRule = rule_choice(active_ability("GA_MainGameState_SuggestChangeRules_C", directorAddress),
+        progress, subsystem)
+    local discardWidget = not proposedRule and discard_widget(cardsWidget) or nil
+    local skills, doping, doubleDrink = running_skills(subsystem)
+    local boardAbility, offerChoice
+    local boardActive = false
+    local trick
+    local glasses = {}
+    local stage = "waiting"
+    if proposedRule then
+        stage = "rule"
+    elseif discardWidget then
+        stage = "discard"
+    else
+        boardAbility = active_ability("GA_MainGameState_PlayDrinkToBoard_C", directorAddress)
+        offerChoice = boardAbility and boardAbility["WB Choise"] or nil
+        boardActive = boardAbility ~= nil
+        if boardActive and visible(offerChoice) then
+            stage = "offer"
+            hadPickInput = false
+            bellInProgress, bellChance = false, nil
+            pairReductionChance = nil
+            if pairInProgress then
+                pairInProgress, firstPairSlot = false, nil
+                os.remove(pairPath)
+            end
+            publicAsta = asta_base(subsystem, femmeStatus)
+            publicOffer, publicDrinks, unresolvedDynamic = public_offer(boardAbility, publicAsta)
+            reset_glass_changes()
+        else
+            local selectAbility = active_ability("GA_MainGameState_SelectGlassPlayer_C", directorAddress)
+            local cardInput = active_ability("GA_MainGameState_SelectTrickCard_C", directorAddress) ~= nil
+            local pairAbility = doubleDrink and not selectAbility
+                and active_ability("GA_SkillEffect_SelectGlassTwice_C", directorAddress) or nil
+            local handler = subsystem.GlassPlacementHandler
+            local selecting = (selectAbility or pairAbility) and valid(handler) and #handler.GlassesOnBoard >= 2
+            if selecting then hadPickInput = true end
+            if cardInput or selecting or pairAbility then
+                if valid(handler) then
+                    for index, method in ipairs(glassMethods) do glasses[index] = query(handler, method) end
+                end
+                local cardsVisible = visible(cardsWidget)
+                trick = current_trick(subsystem, glasses, selecting, cardsVisible, skills,
+                    pairAbility ~= nil or (selecting and (doubleDrink or pairInProgress)), selecting and bellInProgress)
+                if trick then
+                    stage = "trick"
+                    if trick.id == 8 then
+                        local coinAbility = active_ability("GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C",
+                            directorAddress)
+                        local target = coinAbility and coinAbility["Selected Glass"]
+                        if valid(target) then
+                            for index = 1, #glassMethods do
+                                if valid(glasses[index]) and glasses[index]:GetAddress() == target:GetAddress() then
+                                    trick.changeTarget = index
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    if trick.id == 2 then
+                        local picked = #trick.selected == 1 and trick.selected[1] or nil
+                        if not pairInProgress or (picked and picked ~= firstPairSlot) then
+                            pairInProgress, firstPairSlot = true, picked
+                            remember_pair(game, turn, picked)
+                        elseif #trick.selected == 0 and firstPairSlot and not valid(glasses[firstPairSlot]) then
+                            trick.selected[1] = firstPairSlot
+                        end
+                    end
+                elseif cardInput and cardsVisible and not cardsWidget.bDiscardMode then
+                    stage = "cards"
+                    bellInProgress, bellChance = false, nil
+                    if pairInProgress and not doubleDrink then
+                        pairInProgress, firstPairSlot = false, nil
+                        pairReductionChance = nil
+                        os.remove(pairPath)
+                    end
+                elseif selecting then
+                    stage = "pick"
+                end
+            elseif hadPickInput then
+                stage = "settling"
+            end
+        end
+    end
+
+    local limit = query(progress, "GetHandLimit")
+    if type(limit) ~= "number" then limit = progress.BaseHandLimit end
+    local handCount = #progress.CurrentSkillItems
+    local discard, wallet = discards_and_wallet(subsystem, progress, discardWidget)
+    local playerAtLimit = valid(playerStatus) and playerStatus.AlcoholMax > 0
+        and playerStatus.AlcoholCurrent >= playerStatus.AlcoholMax
+    if stage ~= "discard" and (playerAtLimit or (valid(playerStatus) and playerStatus.bBusted == true)
+        or (valid(femmeStatus) and femmeStatus.bBusted == true)) then
+        stage = "settling"
+    end
+    if stage == "waiting" or stage == "settling" then
+        if stage == "waiting" then
+            if boardActive then
+                stage = "preparing_offer"
+            elseif query(subsystem, "IsDialogueVisible") == true then
+                stage = "dialogue"
+            end
+        end
+        local outcome = stage == "settling" and valid(playerStatus) and valid(femmeStatus)
+            and ',"player":' .. status_json(playerStatus) .. ',"femme":' .. status_json(femmeStatus) or ""
+        publish('"stage":' .. json(stage) .. ',"match":' .. json(game) .. ',"turn":' .. json(turn) .. outcome
+            .. ',"hand_count":' .. json(handCount) .. ',"hand_limit":' .. json(limit) .. ',"wallet":' .. wallet)
+        return
+    end
+
+    if not valid(playerStatus) or not valid(femmeStatus) then
+        publish('"stage":"waiting"')
+        return
+    end
+    local restriction = subsystem.TrickUseRestriction
+    local firstOnly = restriction and restriction.bLockToFirstUsedSkillItemID == true
+    local hand, playable = hand_json(subsystem, progress, cardsWidget, stage, playerStatus, restriction)
+    if stage == "cards" then lastPlayable = playable end
+    if trick and trick.id == 1 then
+        local prior = lastPlayable and lastPlayable[1]
+        trick.checkExtra = trick.checkExtra or (prior and checkExtraByRank[prior.rank])
+    elseif trick and trick.id == 2 then
+        for _, skill in ipairs(skills) do
+            if skill.class == "BP_SkillEffect_ReduceAlcoholResultRandom_C"
+                and type(skill.effect.RandomPercent) == "number" then
+                pairReductionChance = skill.effect.RandomPercent
+                break
+            end
+        end
+        local prior = lastPlayable and lastPlayable[2]
+        pairReductionChance = pairReductionChance or (prior and pairReductionByRank[prior.rank])
+        trick.pairReduction = pairReductionChance
+    end
+    if trick and trick.id == 5 then
+        local priorBell = lastPlayable and lastPlayable[5]
+        bellInProgress = true
+        bellChance = trick.success or bellChance or (priorBell and bellSuccessByRank[priorBell.rank])
+        trick.success = bellChance
+    end
+    if trick and trick.id == 4 and lastPlayable and lastPlayable[4] then
+        trick.multiplier = trick.multiplier or (lastPlayable[4].rank and lastPlayable[4].rank + 2)
+        trick.followupBlessings = lastPlayable[4].count - 1
+        if not firstOnly then
+            trick.followupBellRank = lastPlayable[5] and (lastPlayable[5].rank or 0)
+            trick.followupKiss = lastPlayable[9] ~= nil
+        end
+    end
+    local aimedEffect
+    if trick and trick.id == 4 then
+        aimedEffect = "BP_SkillEffect_SelectGlass_MultiplyAlcohol_C"
+    elseif trick and trick.id == 8 then
+        aimedEffect = "BP_SkillEffect_SelectGlass_ChangeDrink_CoinFlip_C"
+    end
+    local standard, reverseFemme, overkillMargin, blessingDrop, playerEffects, femmeEffects, redirect, settlementBlock =
+        cup_effects_can_be_compared(subsystem, playerStatus, femmeStatus, skills, aimedEffect)
+    local trickSettlementKnown = trick ~= nil and standard
+        and (trick.id == 2 or trick.id == 4 or trick.id == 5 or trick.id == 6)
+    local firstTrick = subsystem.FirstUsedTrickSkillItemID
+    local readCups = stage == "cards" or stage == "pick" or stage == "trick"
+
+    local offers, known, revealed = nil, {"null", "null", "null"}, {}
+    local knownDrinks, revealedIds = {"null", "null", "null"}, {}
+    if stage == "offer" or readCups then
+        if not publicDrinks then publicOffer, publicDrinks, unresolvedDynamic = public_offer(boardAbility, publicAsta) end
+        offers = publicOffer
+    end
+    if readCups then
+        for index = 1, #glassMethods do
+            local cup = glasses[index]
+            if valid(cup) then
+                if cup.bIsOpenedToPlayer and cup.bIsKnownToPlayer then
+                    local drink = cup.DrinkData
+                    if valid(drink) then
+                        local abv = public_strength(drink, publicAsta)
+                        known[index] = json(abv)
+                        knownDrinks[index] = json(drink.DrinkID)
+                        revealedIds[index] = drink.DrinkID
+                        revealed[index] = abv
+                    end
+                end
+            end
+        end
+        observe_glasses(trick, firstTrick, revealed, revealedIds)
+    end
+    if readCups and (pairInProgress or doubleDrink or firstTrick == 2 or firstTrick == 5 or firstTrick == 6
+        or (firstTrick == 9 and not redirect)) then
+        standard = false
+        settlementBlock = settlementBlock or "card_selection"
+    end
+    local refreshCost = stage == "offer" and boardAbility.RerollCost or nil
+    local rerollCount = stage == "offer" and boardAbility.RerollCount or nil
+    if stage == "offer" then
+        if offerChoice.UseMoney == true and type(offerChoice.UseMoneyCount) == "number" then
+            refreshCost = type(refreshCost) == "number" and math.max(refreshCost, offerChoice.UseMoneyCount)
+                or offerChoice.UseMoneyCount
+        end
+    end
+    local canChange = type(refreshCost) == "number" and refreshCost <= progress.CurrentCoins
+        and query(offerChoice.NavButtonLeft, "GetIsEnabled") ~= false
+    publish('"stage":' .. json(stage) .. ',"match":' .. json(game) .. ',"turn":' .. json(turn)
+        .. ',"trick":' .. trick_json(trick)
+        .. ',"player":' .. status_json(playerStatus) .. ',"femme":' .. status_json(femmeStatus)
+        .. ',"standard_rules":' .. json(standard) .. ',"can_change":' .. json(canChange)
+        .. ',"settlement_block":' .. json(settlementBlock)
+        .. ',"trick_settlement_known":' .. json(trickSettlementKnown == true)
+        .. ',"drink_refresh_cost":' .. json(type(refreshCost) == "number" and refreshCost or nil)
+        .. ',"drink_refresh_count":' .. json(type(rerollCount) == "number" and rerollCount or nil)
+        .. ',"femme_reverse":' .. json(reverseFemme == true)
+        .. ',"femme_overkill_margin":' .. json(type(overkillMargin) == "number" and overkillMargin or nil)
+        .. ',"player_blessing_drop":' .. json(blessingDrop)
+        .. ',"player_drink_effects":' .. (playerEffects or '[]')
+        .. ',"femme_drink_effects":' .. (femmeEffects or '[]')
+        .. ',"doping_active":' .. json(doping)
+        .. ',"trick_locked_to_first":' .. json(firstOnly == true)
+        .. ',"reset_hand_used":' .. json(stage == "cards" and (firstTrick == 10
+            or query(subsystem, "WasTrickUsedThisRound", 10) == true))
+        .. ',"fixed_card_drinks":' .. json(standard and not reverseFemme and subsystem.CoinGainedMultiplier == 1)
+        .. ',"rule":' .. (proposedRule or 'null')
+        .. ',"offers":[' .. table.concat(offers or {}, ',') .. '],"known_cups":[' .. table.concat(known, ',') .. ']'
+        .. ',"known_drinks":[' .. table.concat(knownDrinks, ',') .. ']'
+        .. ',"glass_changes":' .. glass_changes_json() .. ',"unresolved_glass_change":'
+        .. json((pendingChange and pendingChange.confirmed == true
+            and (not trick or not trick.id)) or (not pendingChange and alters_drink(firstTrick) and #changes == 0))
+        .. ',"public_drinks":[' .. table.concat(publicDrinks or {}, ',') .. ']'
+        .. ',"unresolved_dynamic_drink":' .. json(unresolvedDynamic == true)
+        .. ',"hand_count":' .. json(handCount)
+        .. ',"hand_limit":' .. json(type(limit) == "number" and limit or nil)
+        .. ',"discard":' .. discard .. ',"wallet":' .. wallet
+        .. ',"hand":' .. hand)
+end
+
+return poll

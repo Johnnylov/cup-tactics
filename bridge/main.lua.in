@@ -1,0 +1,16 @@
+local directory = @STATE_DIR@
+local load, loadError = loadfile(@READER@)
+if not load then
+    print("[CupTactics] " .. tostring(loadError) .. "\n")
+    return
+end
+local read = load(directory)
+local lastError
+
+LoopInGameThreadWithDelay(100, function()
+    local ok, error = pcall(read)
+    if not ok and error ~= lastError then
+        print("[CupTactics] Reader error: " .. tostring(error) .. "\n")
+    end
+    lastError = not ok and error or nil
+end)
