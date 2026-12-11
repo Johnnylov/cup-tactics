@@ -38,7 +38,7 @@ try {
 }
 
 $dist = Join-Path $build "dist"
-& $Python -m PyInstaller --noconfirm --onedir --windowed --name CupTactics `
+& $Python -m PyInstaller --clean --noconfirm --onedir --windowed --name CupTactics `
     --workpath "$build/pyinstaller" --distpath $dist --specpath $build `
     --icon "$repo/assets/cup-tactics.ico" --add-data "$repo/assets/cup-tactics.ico;assets" `
     --add-data "$repo/bridge;bridge" --add-data "$runtime;vendor/ue4ss" "$repo/advisor.py"

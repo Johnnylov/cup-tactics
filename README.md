@@ -1,6 +1,6 @@
 # 杯策 · CupTactics
 
-<img src="assets/cup-tactics.png" alt="杯策图标" width="80">
+<img src="assets/cup-tactics.png" alt="梵·醺儿同人头像" width="80">
 
 适用于 Steam 版《酒鬼女神的酒诡》（Drunken Goddess Reflux / PUKEY GODDESS SHOT TRICK）的 Windows 桌面助手。
 
@@ -48,7 +48,7 @@ THIRD_PARTY_NOTICES.txt  第三方许可和来源
 
 规则和弃牌权重参考 [RainsOver 的 PukeyOverlay](https://github.com/RainsOver/pukey-goddess-shot-trick-overlay)，适用的 MIT 许可见 `THIRD_PARTY_NOTICES.txt`。Windows 包附带 [UE4SS 4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) 及运行库的许可，见包里的 `licenses/`。项目其他部分的再分发权限以权利人授权为准。
 
-本项目是《酒鬼女神的酒诡》的非官方同人工具，与游戏开发商和发行商无隶属关系。图标为原创。建议基于当前读取到的公开信息，实际结算以游戏为准。游戏更新可能影响桥接兼容性。 [发行商同人指引](https://alliance-arts.co.jp/en/news-detail/2794/)
+本项目是《酒鬼女神的酒诡》的非官方同人工具，与游戏开发商和发行商无隶属关系。图标为参考梵·醺儿角色设定重新绘制的同人头像。建议基于当前读取到的公开信息，实际结算以游戏为准。游戏更新可能影响桥接兼容性。 [发行商同人指引](https://alliance-arts.co.jp/zh-CN/news-detail/2795/)
 
 ### 使用限制
 
