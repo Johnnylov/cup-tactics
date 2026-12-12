@@ -32,7 +32,7 @@ local function publish(body)
     if lastBody == body and now == lastPublish then return end
     local pending = statePath .. ".next"
     local stream = assert(io.open(pending, "wb"))
-    local written = stream:write('{"schema":1,"reader_version":36,"perspective":"player",', body, '}\n')
+    local written = stream:write('{"schema":1,"reader_version":47,"perspective":"player",', body, '}\n')
     if not stream:close() or not written then return end
     os.remove(statePath)
     if os.rename(pending, statePath) then lastBody, lastPublish = body, now end
@@ -43,16 +43,24 @@ local function visible(widget)
 end
 
 local function open_hand(widget, cardAbilityActive)
-    if not visible(widget) or widget.bDiscardMode then return nil end
+    if query(widget, "IsVisible") ~= true or widget.bDiscardMode then return nil end
+    if query(widget, "IsInViewport") ~= true then
+        local tree = query(widget, "GetOuter")
+        if not visible(query(tree, "GetOuter")) then return nil end
+    end
     local enabled = query(widget, "GetIsEnabled")
     if enabled == true or (cardAbilityActive and enabled ~= false) then return widget end
 end
 
+local function ability_is_running(ability)
+    return valid(ability) and ability.bIsActive == true and ability.bIsAbilityEnding ~= true
+end
+
 local function active_ability(className, directorAddress)
     local ability = activeAbilities[className]
-    if valid(ability) and ability.bIsActive == true then return ability end
+    if ability_is_running(ability) then return ability end
     for _, candidate in ipairs(FindAllOf(className) or {}) do
-        if valid(candidate) and candidate.bIsActive == true then
+        if ability_is_running(candidate) then
             local owner = candidate:GetOuter()
             if valid(owner) and owner:GetAddress() == directorAddress then
                 activeAbilities[className] = candidate
@@ -159,23 +167,29 @@ local function item_slots(items, cards)
     return '[' .. table.concat(slots, ',') .. ']'
 end
 
-local extraDiscardWidget, discardScanDelay = nil, 0
+local extraDiscardWidget, extraHandWidget, handScanDelay = nil, nil, 0
 
 local function discard_widget(cardsWidget)
     if visible(cardsWidget) and cardsWidget.bDiscardMode == true then return cardsWidget end
     if visible(extraDiscardWidget) and extraDiscardWidget.bDiscardMode == true then return extraDiscardWidget end
     extraDiscardWidget = nil
-    if discardScanDelay > 0 then
-        discardScanDelay = discardScanDelay - 1
+    if handScanDelay > 0 then
+        handScanDelay = handScanDelay - 1
         return nil
     end
-    discardScanDelay = 4
+    handScanDelay = 4
+    local openCount = 0
+    extraHandWidget = nil
     for _, widget in ipairs(FindAllOf("BCS_HandCardsWidget") or {}) do
         if visible(widget) and widget.bDiscardMode == true then
-            extraDiscardWidget = widget
-            return widget
+            extraDiscardWidget = extraDiscardWidget or widget
+        elseif open_hand(widget, false) then
+            openCount = openCount + 1
+            extraHandWidget = widget
         end
     end
+    if openCount ~= 1 then extraHandWidget = nil end
+    return extraDiscardWidget
 end
 
 local function discard_json(widget, cards)
@@ -436,6 +450,7 @@ local targetingAbilities = {
     [6] = "GA_SkillEffect_SelectGlass_RemoveGlass_C",
     [8] = "GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C",
 }
+local targetProperties = {[4] = "As BP Glass", [8] = "Selected Glass"}
 local targetCards = {[1] = true, [2] = true, [4] = true, [5] = true, [6] = true, [8] = true}
 local activeTurn, activeDirector, publicOffer, publicDrinks, publicAsta, unresolvedDynamic
 local changes, seenGlasses, seenDrinkIds, pendingChange
@@ -541,7 +556,7 @@ local function discards_and_wallet(subsystem, progress, widget)
 end
 
 local function current_trick(subsystem, cups, selecting, skills, selectingPair, selectingBell, aimingCard,
-    cardInput, coinflip)
+    cardInput, coinflip, pairHandoff, requireCollision)
     local item = subsystem.TrickCancelSkillItem
     local hasItem = valid(item)
     local cardId
@@ -559,16 +574,28 @@ local function current_trick(subsystem, cups, selecting, skills, selectingPair, 
     if not cardId then return nil end
 
     local targetable, available, selected, opened = {}, {}, {}, {}
+    local bartender = subsystem.Bartender
     for index = 1, #glassMethods do
         local cup = cups[index]
         if valid(cup) then
             local isOpened = cup.bIsOpenedToPlayer == true
-            if cup.IsSelected == true then
+            local owner = (selectingPair or subsystem.bIsReverseGlassSelect == true) and cup.SelectedBy
+            local claimed = valid(owner)
+            local bartenderPicked = claimed and valid(bartender) and owner:GetAddress() == bartender:GetAddress()
+            -- A bartender's pick does not confirm the player's card target.
+            if not bartenderPicked and (cup.IsSelected == true or (selectingPair and claimed)) then
                 selected[#selected + 1] = index
-            elseif (cardId ~= 1 or not isOpened) and (cup.WaitSelectForSkill == true or selecting)
-                and query(cup, "GetActorEnableCollision") ~= false then
-                if cup.WaitSelectForSkill == true then targetable[#targetable + 1] = index end
-                if selecting then available[#available + 1] = index end
+            elseif (not bartenderPicked or (not selectingPair and not selectingBell)) and (cardId ~= 1 or not isOpened) then
+                local waiting = cup.WaitSelectForSkill == true
+                if waiting or selecting then
+                    local collision = query(cup, "GetActorEnableCollision")
+                    if pairHandoff then
+                        if waiting and collision == true then available[#available + 1] = index end
+                    elseif collision == true or (not requireCollision and collision ~= false) then
+                        if waiting then targetable[#targetable + 1] = index end
+                        if selecting then available[#available + 1] = index end
+                    end
+                end
             end
             if isOpened then opened[#opened + 1] = index end
         end
@@ -713,15 +740,62 @@ local function glass_changes_json()
 end
 
 local subsystem, progress, selection
+local glassGuides = {}
+local guideScanDelay = 0
 
-local function poll()
+local function shown_glass_guide(guide)
+    if not valid(guide) or guide.bIsShown ~= true or query(guide, "IsVisible") ~= true then return false end
+    local tree = query(guide, "GetOuter")
+    return visible(query(tree, "GetOuter"))
+end
+
+local function glass_guide_open()
+    if guideScanDelay > 0 then
+        guideScanDelay = guideScanDelay - 1
+    else
+        glassGuides = FindAllOf("WB_MainGame_SelectGlassGuide_C") or {}
+        guideScanDelay = 2
+    end
+    for _, guide in ipairs(glassGuides) do
+        if shown_glass_guide(guide) then return true end
+    end
+    return false
+end
+
+local function selection_for(director)
+    if valid(selection) then return selection end
+    local level = director:GetOuter()
+    local world = valid(level) and level:GetOuter()
+    if not valid(world) then return nil end
+    local address = world:GetAddress()
+    -- The game's selector belongs to a world. During travel other worlds can
+    -- still have a live selector with a different input lock.
+    for _, candidate in ipairs(FindAllOf("BCS_ActorSelectionSubsystem") or {}) do
+        if valid(candidate) then
+            local owner = candidate:GetOuter()
+            if valid(owner) and owner:GetAddress() == address then
+                selection = candidate
+                return selection
+            end
+        end
+    end
+end
+
+local function poll(problem)
+    if problem ~= nil then
+        local detail = tostring(problem):match("reader%.lua:%d+:[^\r\n]*")
+        if detail then detail = detail:sub(1, 300):gsub("[\128-\255]", "?") end
+        publish('"stage":"reader_error","match":' .. json(lastMatch) .. ',"turn":' .. json(activeTurn)
+            .. ',"reader_error":' .. json(detail))
+        return
+    end
     if not valid(subsystem) then subsystem = FindFirstOf("BCS_MainGameSubsystem") end
     if not valid(progress) then progress = FindFirstOf("BCS_PlayerProgressSubsystem") end
     if not valid(subsystem) or subsystem.bIsGamePhase ~= true then
         if activeDirector then
             activeDirector = nil
             activeAbilities = {}
-            selection = nil
+            selection, glassGuides = nil, {}
         end
         local stage = playedMatch and "between_matches" or "waiting"
         local coins = valid(progress) and progress.CurrentCoins or nil
@@ -746,15 +820,17 @@ local function poll()
     local directorAddress = director:GetAddress()
     if game ~= activeDirector then
         discardWatch, lastDiscard = nil, nil
-        extraDiscardWidget, discardScanDelay = nil, 0
+        extraDiscardWidget, handScanDelay = nil, 0
         activeAbilities = {}
-        selection = nil
+        selection, glassGuides = nil, {}
+        guideScanDelay = 0
     end
     if turn ~= activeTurn or game ~= activeDirector then
         activeTurn, activeDirector, publicOffer, publicDrinks = turn, game, nil, nil
         publicAsta, unresolvedDynamic = nil, false
         hadPickInput, hadTrickInput, hadCardInput = false, false, false
-        roundCardsWidget = nil
+        roundCardsWidget, extraHandWidget = nil, nil
+        handScanDelay = 0
         drinksCommitted, awaitingBartender = false, false
         lastPlayable = nil
         bellInProgress, bellChance = false, nil
@@ -764,11 +840,13 @@ local function poll()
     end
     local proposedRule = rule_choice(active_ability("GA_MainGameState_SuggestChangeRules_C", directorAddress),
         progress, subsystem)
+    local firstTrick = subsystem.FirstUsedTrickSkillItemID
+    local usedCard = type(firstTrick) == "number" and firstTrick > 0
     local discardWidget = not proposedRule and discard_widget(cardsWidget) or nil
     local skills, doping, doubleDrink = running_skills(subsystem)
     local boardAbility, offerChoice
     local boardActive = false
-    local trick, resolvingTrick, cardWait
+    local trick, resolvingTrick, cardWait, cardWaitInput
     local glasses = {}
     local stage = "waiting"
     if proposedRule then
@@ -798,16 +876,27 @@ local function poll()
             local cardAbility = active_ability("GA_MainGameState_SelectTrickCard_C", directorAddress)
             local cardInput = cardAbility ~= nil
             hadCardInput = hadCardInput or cardInput
+            local afterCard = hadCardInput or hadTrickInput or usedCard
             if cardAbility and valid(cardAbility["WB Cards"]) then
                 roundCardsWidget = cardAbility["WB Cards"]
             end
-            local firstTrick = subsystem.FirstUsedTrickSkillItemID
-            local pairAbility = (doubleDrink or pairInProgress or firstTrick == 2) and not selectAbility
+            local pairAbility = (doubleDrink or pairInProgress or firstTrick == 2)
                 and active_ability("GA_SkillEffect_SelectGlassTwice_C", directorAddress) or nil
             local handler = subsystem.GlassPlacementHandler
-            local selecting = (selectAbility or pairAbility) and valid(handler) and #handler.GlassesOnBoard > 0
+            local onBoard = valid(handler) and #handler.GlassesOnBoard > 0
+            local selecting = (selectAbility or pairAbility) and onBoard
+            local hasMarkedTarget = false
+            if onBoard then
+                for index, method in ipairs(glassMethods) do
+                    local glass = query(handler, method)
+                    glasses[index] = glass
+                    hasMarkedTarget = hasMarkedTarget or (valid(glass) and glass.WaitSelectForSkill == true) or false
+                end
+            end
             local aimingCard, aimingAbility
-            if not selecting then
+            local overlappingTargets = false
+            -- The ordinary picker can be active while the card still owns cup input.
+            if not pairAbility then
                 local item = subsystem.TrickCancelSkillItem
                 if valid(item) and targetingAbilities[item.SkillItemID] then
                     aimingCard = item.SkillItemID
@@ -825,6 +914,24 @@ local function poll()
                         end
                     end
                 end
+                -- The cancel item and effect list can clear during a follow-up
+                -- card even though FirstUsedTrickSkillItemID still names the first card.
+                if not aimingAbility and onBoard and hasMarkedTarget and afterCard then
+                    for id, class in pairs(targetingAbilities) do
+                        local candidate = active_ability(class, directorAddress)
+                        local property = targetProperties[id]
+                        if candidate and not (property and valid(candidate[property])) then
+                            if aimingAbility then
+                                aimingAbility, aimingCard, overlappingTargets = nil, nil, true
+                                break
+                            end
+                            aimingAbility, aimingCard = candidate, id
+                        end
+                    end
+                elseif not aimingAbility and onBoard and targetingAbilities[firstTrick] then
+                    aimingAbility = active_ability(targetingAbilities[firstTrick], directorAddress)
+                    if aimingAbility then aimingCard = firstTrick end
+                end
             end
             local coinflip = subsystem.bIsRecoverCoinFlip ~= true and visible(FindFirstOf("WB_CoinFlip_C"))
             local bartenderPicking = false
@@ -839,38 +946,65 @@ local function poll()
             if drinksCommitted then
                 stage = "settling"
                 hadTrickInput = false
-            elseif (hadCardInput or hadTrickInput or hadPickInput) and not awaitingBartender
+            elseif (afterCard or hadPickInput) and not awaitingBartender
                 and query(subsystem, "IsTrickOveruseSelfDestructPending") == true then
                 stage = "trick_overuse"
-            elseif hadCardInput or selecting or aimingAbility or hadTrickInput or coinflip or publicDrinks then
-                if not valid(selection) then selection = FindFirstOf("BCS_ActorSelectionSubsystem") end
-                local canClickGlass = query(selection, "IsSelectionEnabled") == true
-                local pickOpen = false
-                if valid(handler) then
-                    for index, method in ipairs(glassMethods) do
-                        local glass = query(handler, method)
-                        glasses[index] = glass
-                        if selecting and canClickGlass and valid(glass) and glass.IsSelected ~= true
-                            and query(glass, "GetActorEnableCollision") ~= false then
-                            pickOpen = true
+            elseif afterCard or selecting or aimingAbility or coinflip or publicDrinks then
+                local inDialogue = afterCard and query(subsystem, "IsDialogueVisible") == true
+                local pairEvidence = (pairInProgress and firstPairSlot ~= nil) or doubleDrink or firstTrick == 2
+                local selectionEnabled
+                if selecting or aimingAbility or cardInput or pairEvidence or (afterCard and onBoard) then
+                    selectionEnabled = query(selection_for(director), "IsSelectionEnabled")
+                end
+                -- A visible drinking prompt plus cup collision can establish input when
+                -- the selector is missing. An explicit lock always wins.
+                local guideOpen = (not selecting or selectionEnabled == nil) and not coinflip and not bartenderPicking
+                    and not boardActive and not inDialogue and onBoard and afterCard and glass_guide_open()
+                selecting = selecting or guideOpen
+                -- The native picker enables the selector independently of subtitles.
+                local canClickGlass = selectionEnabled == true
+                    and (not inDialogue or selectAbility ~= nil or pairAbility ~= nil or aimingAbility ~= nil)
+                local guideFallback = guideOpen and selectionEnabled == nil and not aimingAbility
+                local requireCollision = inDialogue or guideOpen
+                local clickableCups = 0
+                if selecting and (canClickGlass or guideFallback) then
+                    for index = 1, #glassMethods do
+                        local glass = glasses[index]
+                        if valid(glass) and glass.IsSelected ~= true then
+                            local collision = query(glass, "GetActorEnableCollision")
+                            if collision == true or (not requireCollision and collision ~= false) then
+                                clickableCups = clickableCups + 1
+                            end
                         end
                     end
                 end
+                local pickOpen = clickableCups > 0 and not overlappingTargets
                 local availableHand
-                if not pickOpen and not bartenderPicking and (hadCardInput or hadTrickInput or publicDrinks) then
+                if not pickOpen and not bartenderPicking and not inDialogue and (afterCard or publicDrinks) then
                     -- A previously captured widget can remain visible while the director opens a different hand.
                     availableHand = open_hand(roundCardsWidget, cardInput)
                         or open_hand(cardsWidget, cardInput)
+                        or (afterCard and open_hand(extraHandWidget, false))
                 end
-                trick = current_trick(subsystem, glasses, selecting, skills,
-                    pairAbility ~= nil or (selecting and (doubleDrink or pairInProgress or firstTrick == 2)),
-                    selecting and (bellInProgress or firstTrick == 5), aimingAbility and aimingCard, cardInput, coinflip)
-                local trickOpen = false
+                -- Between activations, native markers can establish the first choice
+                -- when the bridge missed the frame where it happened.
+                local pairHandoff = not selecting and not availableHand and not bartenderPicking and not boardActive
+                    and not coinflip and not aimingAbility and onBoard and pairEvidence
+                local pairSelection = pairAbility ~= nil or pairHandoff or (selecting and pairEvidence and not aimingAbility)
+                local bellSelection = selecting and not aimingAbility and (bellInProgress or firstTrick == 5)
+                trick = current_trick(subsystem, glasses, selecting, skills, pairSelection, bellSelection,
+                    aimingAbility and aimingCard, cardInput, coinflip, pairHandoff, requireCollision)
+                if pairHandoff and not firstPairSlot
+                    and (not canClickGlass or #trick.selected ~= 1 or #trick.targetable == 0) then
+                    trick = nil
+                end
+                local trickOpen, pairComplete = false, false
                 if trick then
-                    if trick.id == 4 or trick.id == 8 then
+                    local property = targetProperties[trick.id]
+                    if property then
                         local ability = (aimingCard == trick.id and aimingAbility)
                             or active_ability(targetingAbilities[trick.id], directorAddress)
-                        local target = ability and ability[trick.id == 4 and "As BP Glass" or "Selected Glass"]
+                        local target = ability and ability[property]
                         if valid(target) then
                             for index = 1, #glassMethods do
                                 if valid(glasses[index]) and glasses[index]:GetAddress() == target:GetAddress() then
@@ -880,13 +1014,18 @@ local function poll()
                             end
                         end
                     end
-                    if trick.id == 2 and selecting then observe_pair_selection(trick, game, turn) end
-                    local confirmed = trick.id == 2 and #trick.selected >= 2
+                    if trick.id == 2 and (selecting or pairHandoff) then observe_pair_selection(trick, game, turn) end
+                    pairComplete = trick.id == 2 and #trick.selected >= 2
+                    local confirmed = pairComplete
                         or (trick.id ~= 2 and (#trick.selected > 0 or trick.changeTarget ~= nil))
                         or (trick.id == 8 and pendingChange and pendingChange.confirmed)
-                    trickOpen = trick.coinflip or (canClickGlass and not confirmed and #trick.targetable > 0)
+                    trickOpen = trick.coinflip
+                        or ((canClickGlass or guideFallback) and not confirmed and #trick.targetable > 0)
                 end
-                if availableHand and not (trickOpen and (aimingAbility or trick.coinflip)) then
+                if pairComplete then
+                    stage, resolvingTrick, trick = "card_result", trick, nil
+                    drinksCommitted, hadTrickInput = true, false
+                elseif availableHand and not (trickOpen and (aimingAbility or trick.coinflip)) then
                     cardsWidget = availableHand
                     resolvingTrick, trick = trick, nil
                     stage = "cards"
@@ -900,24 +1039,45 @@ local function poll()
                 elseif trickOpen then
                     stage = "trick"
                     hadTrickInput, awaitingBartender = true, false
+                elseif pickOpen and not (pairSelection or bellSelection) then
+                    resolvingTrick, trick = trick, nil
+                    stage = "pick"
+                    hadPickInput, hadTrickInput, awaitingBartender = true, false, false
                 elseif trick then
                     hadTrickInput = true
                     stage = awaitingBartender and "settling" or "card_result"
                     resolvingTrick, trick = trick, nil
-                elseif pickOpen then
-                    stage = "pick"
-                    hadPickInput, hadTrickInput, awaitingBartender = true, false, false
                 elseif awaitingBartender or hadPickInput then
                     stage = "settling"
-                elseif hadTrickInput or (hadCardInput and type(firstTrick) == "number" and firstTrick > 0) then
+                elseif hadTrickInput or usedCard then
                     stage = "card_result"
                 end
                 if stage == "card_result" then
-                    if selecting or aimingAbility then
-                        cardWait = canClickGlass and "no_target" or "glass_locked"
+                    if pairComplete then
+                        cardWait = inDialogue and "pair_dialogue" or "pair_complete"
+                    elseif overlappingTargets then
+                        cardWait = "overlapping_targets"
+                    elseif inDialogue then
+                        cardWait = "dialogue"
+                    elseif selecting or aimingAbility or pairHandoff then
+                        if selectionEnabled == nil then
+                            cardWait = "selector_unavailable"
+                        else
+                            cardWait = canClickGlass and "no_target" or "glass_locked"
+                        end
                     else
                         cardWait = "no_open_input"
                     end
+                    cardWaitInput = '{"first_card_id":' .. json(usedCard and firstTrick or nil)
+                        .. ',"target_card_id":' .. json(resolvingTrick and resolvingTrick.id)
+                        .. ',"selector_enabled":' .. json(selectionEnabled)
+                        .. ',"cup_ability":' .. json(selectAbility ~= nil)
+                        .. ',"pair_ability":' .. json(pairAbility ~= nil)
+                        .. ',"target_ability":' .. json(aimingAbility ~= nil)
+                        .. ',"hand_ability":' .. json(cardInput)
+                        .. ',"dialogue_visible":' .. json(inDialogue)
+                        .. ',"cup_guide":' .. json(guideOpen == true)
+                        .. ',"clickable_cups":' .. json(clickableCups) .. '}'
                 end
             elseif hadPickInput or awaitingBartender then
                 stage = "settling"
@@ -946,7 +1106,9 @@ local function poll()
         end
         local outcome = stage == "settling" and valid(playerStatus) and valid(femmeStatus)
             and ',"player":' .. status_json(playerStatus) .. ',"femme":' .. status_json(femmeStatus) or ""
+        local settlementDialogue = stage == "settling" and query(subsystem, "IsDialogueVisible") == true
         publish('"stage":' .. json(stage) .. ',"match":' .. json(game) .. ',"turn":' .. json(turn) .. outcome
+            .. (settlementDialogue and ',"settlement_dialogue":true' or "")
             .. ',"hand_count":' .. json(handCount) .. ',"hand_limit":' .. json(limit) .. ',"wallet":' .. wallet)
         return
     end
@@ -999,7 +1161,6 @@ local function poll()
         cup_effects_can_be_compared(subsystem, playerStatus, femmeStatus, skills, aimedEffect)
     local trickSettlementKnown = trick ~= nil and standard
         and (trick.id == 2 or trick.id == 4 or trick.id == 5 or trick.id == 6)
-    local firstTrick = subsystem.FirstUsedTrickSkillItemID
     local readCups = stage == "cards" or stage == "pick" or stage == "trick" or stage == "card_result"
 
     local offers, known, revealed = nil, {"null", "null", "null"}, {}
@@ -1052,6 +1213,7 @@ local function poll()
         and query(offerChoice.NavButtonLeft, "GetIsEnabled") ~= false
     publish('"stage":' .. json(stage) .. ',"match":' .. json(game) .. ',"turn":' .. json(turn)
         .. ',"card_wait":' .. json(cardWait)
+        .. ',"card_wait_input":' .. (cardWaitInput or 'null')
         .. ',"trick":' .. trick_json(trick)
         .. ',"player":' .. status_json(playerStatus) .. ',"femme":' .. status_json(femmeStatus)
         .. ',"standard_rules":' .. json(standard) .. ',"can_change":' .. json(canChange)

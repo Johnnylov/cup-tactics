@@ -977,23 +977,39 @@ def flip_play(assignments, scores, slots=CUP_PREFERENCE):
 
 
 def advise_card_result(state):
+    card_wait = state.get("card_wait")
+    if card_wait in ("pair_complete", "pair_dialogue"):
+        reason = "两杯都已选中，等游戏完成饮酒结算。"
+        if card_wait == "pair_dialogue":
+            reason = "两杯都已选中。如果游戏显示继续提示，先完成对话。"
+        return Decision("等待双杯双饮结算", reason, "", "")
     known = state.get("known_cups") or ()
     revealed = "、".join(f"{name} {amount:+d}" for name, amount in zip(CUP_LABELS, known) if type(amount) is int)
+    heading = "出牌对话中" if card_wait == "dialogue" else "酒诡演出中"
     if not state.get("unresolved_glass_change"):
         preview = advise(state | {"stage": "pick"})
         if preview.cups or preview.action.startswith("选已知安全的"):
             preferred = next((cup.name for cup in preview.cups if cup.preferred), None)
             hint = f"按当前酒强，开放选杯后可优先考虑{preferred}。" if preferred else preview.explanation
-            return Decision("酒诡结果已更新" if revealed else "酒诡演出中", hint, "", "", preview.cups)
+            if card_wait == "dialogue":
+                hint = "完成游戏里的出牌对话后再选杯。" + hint
+            elif card_wait == "selector_unavailable":
+                hint = "杯策还没读到本场的选杯输入。" + hint
+            elif revealed:
+                heading = "酒诡结果已更新"
+            return Decision(heading, hint, "", "", preview.cups)
     reason = {
+        "dialogue": "如果游戏显示继续提示，先完成出牌对话。",
+        "overlapping_targets": "游戏仍在交接卡牌目标，等当前可选目标确认。",
+        "selector_unavailable": "杯策还没读到本场的选杯输入。",
         "glass_locked": "游戏暂时锁定杯位，开放后会更新选杯建议。",
         "no_target": "游戏当前没有开放可选目标。",
-    }.get(state.get("card_wait"), "等游戏重新开放手牌或选杯。")
+    }.get(card_wait, "等游戏重新开放手牌或选杯。")
     if state.get("unresolved_glass_change"):
-        reason = "改酒结果尚未揭晓。游戏显示新酒强后会更新概率。"
+        reason += " 改酒结果尚未揭晓。"
     elif revealed:
         reason += f" 已揭晓 {revealed}。"
-    return Decision("酒诡演出中", reason, "", "")
+    return Decision(heading, reason, "", "")
 
 
 def advise_selected_trick(state):
@@ -1518,6 +1534,12 @@ def advise(state):
         return advise_selected_trick(state)
     if stage == "card_result":
         return advise_card_result(state)
+    if stage == "reader_error":
+        detail = state.get("reader_error")
+        reason = "本次游戏状态读取失败，接口会自动重试。"
+        if detail:
+            reason += f"\n{detail}"
+        return Decision("游戏接口读取中断", reason, "", "")
     if stage == "trick_overuse":
         return Decision("醉意上限已耗尽", "游戏正在进入酒诡过量结局。", "", "")
     if stage == "between_matches":
@@ -1533,6 +1555,8 @@ def advise(state):
             return Decision("梵已爆醉", "等待游戏完成结算。", "", "")
         if type(current) is int and type(limit) is int and current >= limit > 0:
             return Decision("醉意达到上限", f"实际醉意 {current}/{limit}。等待游戏判定。", "", "")
+        if state.get("settlement_dialogue"):
+            return Decision("结算对话中", "如果游戏显示继续提示，先完成对话。下一轮的酒组出现后会立即给建议。", "", "")
         return Decision("等待本轮结算", "游戏结算完成后会更新建议。", "", "")
     if stage == "dialogue":
         return Decision("游戏对话中", "选酒还未开放，游戏显示选项后会更新建议。", "", "")

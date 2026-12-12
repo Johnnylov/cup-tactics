@@ -26,8 +26,9 @@ local lastError
 
 LoopInGameThreadWithDelay(100, function()
     local ok, error = pcall(read)
-    if not ok and error ~= lastError then
-        print("[CupTactics] Reader error: " .. tostring(error) .. "\n")
+    if not ok then
+        pcall(read, error)
+        if error ~= lastError then print("[CupTactics] Reader error: " .. tostring(error) .. "\n") end
     end
     lastError = not ok and error or nil
 end)

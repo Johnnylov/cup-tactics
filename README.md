@@ -2,7 +2,7 @@
 
 <img src="assets/cup-tactics.png" alt="梵·醺儿同人头像" width="80">
 
-适用于 Steam 版《酒鬼女神的酒诡》（Drunken Goddess Reflux / PUKEY GODDESS SHOT TRICK）的 Windows 桌面助手。
+适用于 Steam 版《酒鬼女神的酒诡》（Drunken Goddess Reflux / PUKEY GODDESS SHOT TRICK）的 Windows 桌面助手，另提供用于本地策略评估的无画面版。
 
 ## 项目概述
 
@@ -13,6 +13,8 @@
 选酒时，如果游戏确认手中有可用的保命牌，助手会比较用牌和刷新的费用，以及用牌后的爆醉风险。锁酒后会再确认可用手牌和杯位。
 
 ## 快速开始
+
+### 桌面助手
 
 1. 从 [Releases](https://github.com/Johnnylov/cup-tactics/releases/latest) 下载 `CupTactics-Windows-x64.zip`，完整解压到一个文件夹。
 2. 游戏退出后，双击 `CupTactics.exe`，在窗口里点「安装游戏接口」。助手会尝试定位 Steam 游戏目录，需要手动选择时会打开目录选择窗口。
@@ -28,6 +30,19 @@ Windows 包需要 Windows 10 或 11 的 64 位环境，并附带 Python 运行�
 python -m pip install -r windows/requirements-build.txt
 powershell -ExecutionPolicy Bypass -File windows/Build-Windows.ps1 -OutputDirectory .\dist
 ```
+
+### 无画面版
+
+从发行页下载 `CupTactics-Headless-Windows-x64-r5.zip`，完整解压后双击 `Run.cmd`，即可在 CPU 上复放随包提供的策略记录。程序自带运行环境，无需安装 Python 或启动 Steam 游戏。 [下载无画面版](https://github.com/Johnnylov/cup-tactics/releases/tag/v1.1.0)
+
+把同一发行页的 `challenge-96wins.json` 放在 `Run.cmd` 旁边，在 PowerShell 中执行以下命令，可以验证 96 胜记录并从第 96 桌的首份公开酒组开始测试新随机种子。
+
+```powershell
+.\Run.cmd challenge --replay challenge-96wins.json
+.\Run.cmd challenge --from-replay challenge-96wins.json --from-table 96 --seed 9941000 --count 3 --output results\late.json
+```
+
+96 胜来自离线搜索并已通过模拟器回放，到达第 97 桌。地狱 99 的实机通关与公开信息策略自然通关仍待验证。默认挑战策略继续使用基准策略。训练命令、可选 PPO 模型和 Python 源码见无画面包内的 `README.md` 与 `app/`。
 
 ## 项目结构
 

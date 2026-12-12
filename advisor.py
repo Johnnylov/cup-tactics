@@ -15,7 +15,7 @@ CUP_HEADERS = ("杯位", "酒强", "建议选择率", "预计赢", "预计输", 
 COIN_CAP = 999
 MAX_STATE_SIZE = 16_384
 CUP_STAGES = frozenset(("offer", "cards", "trick", "card_result", "pick"))
-HISTORY_STAGES = CUP_STAGES | {"settling", "rule", "discard", "trick_overuse", "between_matches"}
+HISTORY_STAGES = CUP_STAGES | {"settling", "rule", "discard", "trick_overuse", "between_matches", "reader_error"}
 
 
 def percent(value):
@@ -379,7 +379,7 @@ def show_advisor(state_path, history=None):
         title = "现在直接选杯"
         if decision.action.startswith("打碎"):
             title = "打碎不同杯时的结果"
-        elif decision.action in ("酒诡结果已更新", "酒诡演出中"):
+        elif decision.action in ("酒诡结果已更新", "酒诡演出中", "出牌对话中"):
             title = "开放选杯后的预测"
         table_title.configure(text=title)
         notes.configure(text=settlement_note)
